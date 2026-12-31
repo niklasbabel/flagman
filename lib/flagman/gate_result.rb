@@ -167,7 +167,7 @@ module Flagman
 
       tmp = Tempfile.new([ ".flagman-result-", ".json" ], dir)
       begin
-        tmp.write(JSON.pretty_generate(payload) + "\n")
+        tmp.write("#{JSON.pretty_generate(payload)}\n")
         tmp.flush
         tmp.fsync
         tmp.close
@@ -179,7 +179,7 @@ module Flagman
       end
     end
 
-    def initialize(command:, result_path: DEFAULT_RESULT_PATH, out: $stdout, min_tests: 0, timeout: nil, junit_glob: nil)
+    def initialize(command:, result_path: DEFAULT_RESULT_PATH, out: $stdout, min_tests: 0, timeout: nil, junit_glob: nil, strict_evidence: false)
       @command = Array(command).map(&:to_s)
       raise ArgumentError, "command is empty" if @command.empty?
 
@@ -188,6 +188,7 @@ module Flagman
       @min_tests = min_tests.to_i
       @timeout = timeout
       @junit_glob = junit_glob && !junit_glob.to_s.strip.empty? ? junit_glob.to_s : nil
+      @strict_evidence = strict_evidence == true
     end
 
     def call
@@ -198,7 +199,8 @@ module Flagman
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
       Dir.mktmpdir("flagman-run-evidence-") do |evidence_dir|
-        run_result = ProcessRunner.run(@command, env: { EVIDENCE_DIR_ENV => evidence_dir }, out: @out, timeout: @timeout)
+        child_env = build_child_env(evidence_dir)
+        run_result = ProcessRunner.run(@command, env: child_env, out: @out, timeout: @timeout)
         wall_s = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
 
         if run_result.timed_out
@@ -237,6 +239,17 @@ module Flagman
 
     private
 
+    def build_child_env(evidence_dir)
+      env = { EVIDENCE_DIR_ENV => evidence_dir }
+      return env if @junit_glob
+
+      reporters_dir = File.expand_path("reporters", __dir__)
+      rubylib = [ reporters_dir, ENV["RUBYLIB"] ].compact.reject(&:empty?).uniq.join(File::PATH_SEPARATOR)
+      rubyopt = ENV["RUBYOPT"].to_s
+      rubyopt = [ rubyopt, "-rflagman_run_hook" ].reject(&:empty?).join(" ") unless rubyopt.include?("-rflagman_run_hook")
+      env.merge("RUBYLIB" => rubylib, "RUBYOPT" => rubyopt)
+    end
+
     def snapshot_junit_files(glob)
       Dir.glob(glob).each_with_object({}) do |path, map|
         next unless File.file?(path) && !File.symlink?(path)
@@ -269,15 +282,58 @@ module Flagman
       [ recovered_failures, recovered_errors, rerun_tests_run ]
     end
 
+    def read_minitest_evidence(evidence_dir)
+      files = Dir.glob(File.join(evidence_dir, "minitest-*.json")).sort
+      return nil if files.empty?
+
+      valid_files = 0
+      tests_run = 0
+      failures = 0
+      errors = 0
+      skips = 0
+
+      files.each do |path|
+        raise ArgumentError, "refusing symlinked Minitest evidence file: #{File.basename(path)}" if File.symlink?(path)
+        next unless File.file?(path)
+
+        data = begin
+          JSON.parse(File.read(path))
+        rescue JSON::ParserError
+          raise ArgumentError, "corrupt Minitest reporter evidence in #{File.basename(path)}"
+        end
+        unless data.is_a?(Hash) && data["schema"] == "flagman-minitest-evidence/v1"
+          raise ArgumentError, "invalid Minitest reporter evidence schema in #{File.basename(path)}"
+        end
+        unless data["complete"] == true && data["crashed"].to_i.zero?
+          raise ArgumentError, "incomplete or crashed Minitest reporter evidence in #{File.basename(path)}"
+        end
+
+        valid_files += 1
+        tests_run += [ data["tests_run"].to_i, 0 ].max
+        failures += [ data["failures"].to_i, 0 ].max
+        errors += [ data["errors"].to_i, 0 ].max
+        skips += [ data["skips"].to_i, 0 ].max
+      end
+
+      raise ArgumentError, "no valid Minitest reporter evidence files found" if valid_files.zero?
+
+      Summary.new(tests_run:, failures:, errors:, skips:, evidence: "minitest_reporter")
+    end
+
     def evaluate_evidence(output, before_junit:, evidence_dir:)
       if @junit_glob
         after_junit = snapshot_junit_files(@junit_glob)
-        fresh = after_junit.select { |path, sig| before_junit[path] != sig }.keys.sort
+        fresh = after_junit.reject { |path, sig| before_junit[path] == sig }.keys.sort
         raise ArgumentError, "no fresh JUnit XML files written during this run (stale reports are rejected)" if fresh.empty?
 
         [ self.class.parse_junit_files(fresh), 0 ]
       else
-        raw = self.class.parse_minitest(output)
+        reporter_summary = read_minitest_evidence(evidence_dir)
+        if reporter_summary.nil? && @strict_evidence
+          raise ArgumentError, "strict evidence enabled but no structured Minitest reporter or JUnit XML evidence was produced"
+        end
+
+        raw = reporter_summary || self.class.parse_minitest(output)
         rec_f, rec_e, rerun_runs = read_recovered_evidence(evidence_dir)
         adjusted = Summary.new(
           tests_run: [ raw.tests_run - rerun_runs, 0 ].max,

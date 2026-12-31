@@ -31,7 +31,7 @@ module Flagman
     end
 
     def runner_key
-      Digest::SHA256.hexdigest(@runner_name)[0, RUNNER_KEY_LENGTH]
+      Digest::SHA256.hexdigest(@runner_name)[0, RUNNER_KEY_LENGTH].to_s
     end
 
     def to_s

@@ -63,7 +63,7 @@ class ParallelStepsTest < Minitest::Test
 
     assert_operator elapsed, :<, 5.0
     assert_equal [ false, false, true ], ci.results
-    assert ci.echoes.any? { |line, _| line.include?("stopped after") && line.include?("Broken Check failed") }
+    assert(ci.echoes.any? { |line, _| line.include?("stopped after") && line.include?("Broken Check failed") })
   end
 
   def test_cleans_up_surviving_grandchild_in_background_step

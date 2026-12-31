@@ -163,10 +163,10 @@ module Flagman
     private
 
     def record_result(ci, ok, title)
-      if pair_results?(ci)
-        ci.results << [ ok, title ]
+      ci.results << if pair_results?(ci)
+        [ ok, title ]
       else
-        ci.results << ok
+        ok
       end
     end
 

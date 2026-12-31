@@ -182,16 +182,15 @@ module Flagman
         if section.deleted || (@ceiling_files.include?(section.old_path) && !@ceiling_files.include?(section.new_path))
           return [ Finding.new(:deleted_ceiling_file, section.old_path, "guarded ceiling file deleted or moved") ]
         end
+
         return ceiling_findings(path, section.lines)
       end
 
       old_match = detect_test_language(section.old_path)
       new_match = section.deleted ? nil : detect_test_language(section.new_path)
 
-      if old_match && old_match[2] == :test
-        if section.deleted || !(new_match && new_match[2] == :test)
-          return [ Finding.new(:deleted_test_file, section.old_path, "file deleted or moved out of test discovery") ]
-        end
+      if old_match && old_match[2] == :test && (section.deleted || !(new_match && new_match[2] == :test))
+        return [ Finding.new(:deleted_test_file, section.old_path, "file deleted or moved out of test discovery") ]
       end
 
       return [] unless new_match
@@ -320,6 +319,7 @@ module Flagman
     def extract_test_name(body, rules, lang_name, scope, pending_swift_test)
       if lang_name == :swift
         return [ nil, true ] if swift_attr_line?(body)
+
         if pending_swift_test
           return [ nil, true ] if body.strip.empty? || body.match?(SWIFT_ATTR_LINE)
           if (m = body.match(SWIFT_FUNC))
@@ -351,7 +351,7 @@ module Flagman
       if (snapshot = body[SNAPSHOT_OPENER, 1])
         [ [ snapshot, :snapshot ], false ]
       elsif (other = body[HEREDOC_OPENER, 2])
-        [ [ other, (is_oracle_line || pending_oracle) ? :oracle : :other ], false ]
+        [ [ other, is_oracle_line || pending_oracle ? :oracle : :other ], false ]
       elsif is_oracle_line && body.rstrip.end_with?("=")
         [ nil, true ]
       else

@@ -12,7 +12,7 @@ class SystemTestRerunTest < Minitest::Test
       command: %w[bin/rails test:system],
       out:,
       env: {},
-      run: ->(cmd) {
+      run: lambda { |cmd|
         calls << cmd
         [ "1 runs", 0, { "complete" => true, "selected" => [ "FooTest#test_ok" ], "results" => [ { "name" => "FooTest#test_ok", "location" => "test/system/foo_test.rb:10", "code" => ".", "crashed" => false } ] } ]
       }
@@ -30,7 +30,7 @@ class SystemTestRerunTest < Minitest::Test
       rerun_args: %w[--profile 40],
       out:,
       env: { "GITHUB_ACTIONS" => "true" },
-      run: ->(cmd) {
+      run: lambda { |cmd|
         calls << cmd
         if calls.size == 1
           [ "1 failure", 1, { "minitest_major" => 6, "complete" => true, "selected" => [ "FooTest#test_flake" ], "results" => [ { "name" => "FooTest#test_flake", "location" => "test/system/foo_test.rb:12", "code" => "F", "crashed" => false } ] } ]
@@ -53,7 +53,7 @@ class SystemTestRerunTest < Minitest::Test
       command: %w[bin/rails test:system],
       out:,
       env: {},
-      run: ->(_cmd) {
+      run: lambda { |_cmd|
         [ "terminated", 143, nil ]
       }
     )

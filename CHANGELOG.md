@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-31
+
+### Added
+
+- **Structured Minitest Run Evidence Reporter (`"evidence": "minitest_reporter"`):** `flagman run` now injects a lazy `Kernel#require` hook (`flagman_run_hook.rb`) that adds zero overhead to non-Minitest Ruby processes (`rubocop`, `brakeman`, `rails setup`) and auto-registers `Flagman::RunEvidenceReporter` as soon as Minitest 5 or 6 loads. Executed tests, failures, errors, skips, and incomplete/aborted runs are recorded directly to private JSON evidence files rather than parsed from spoofable stdout, and coordinate seamlessly with `flagman system-tests` flake recovery records.
+- **`--strict-evidence` flag on `flagman run` (and `strict_evidence: true` on `Flagman::GateResult`):** Fails closed if a command exits `0` without emitting structured Minitest reporter evidence or fresh JUnit XML (rejecting stdout-only spoofing).
+- **Static Type Checking (`Steepfile` + `steep check`) & Linting (`.rubocop.yml` + `rubocop`):** Added `steep check` to the CI `types` job and a dedicated `lint` job in `.github/workflows/ci.yml`, fixing a `String | nil` slice return type in `Flagman::GateDatabasePrefix#runner_key` and shadowed `EOFError` rescue in `Flagman::ProcessRunner`.
+
 ## [0.1.3] - 2026-12-31
 
 ### Fixed

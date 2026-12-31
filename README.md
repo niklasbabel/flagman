@@ -52,7 +52,7 @@ Test integrity: 1 finding(s).
 | Immediately kills `Tests: Rails` when an overlapped check fails | No | No | **Yes** (`Flagman::ParallelSteps.around`, Rails 8.1 & `main` compatible) |
 | PR test-integrity diff guard (Ruby, JS/TS, Python, Go, Swift) | No | No | **Yes** (`flagman integrity`) |
 | Crash-safe single flaky Minitest rerun + GitHub annotations | No | No | **Yes** (`flagman system-tests`, Minitest 5 & 6) |
-| Zero-work guard + JUnit XML / Minitest verification + timeout enforcement | No | No | **Yes** (`flagman run`) |
+| Zero-work guard + structured Minitest reporter / JUnit XML verification + timeout enforcement | No | No | **Yes** (`flagman run`) |
 
 ---
 
@@ -131,19 +131,22 @@ Flagman ships a single executable: `flagman`.
 ```bash
 bundle exec flagman run \
   --min-tests 1 \
+  --strict-evidence \
   --output tmp/flagman-result.json \
   --junit "tmp/junit/*.xml" \
   --timeout 1800 \
   -- bin/ci
 ```
 
+- **Structured Minitest evidence (automatic):** When `--junit` is not set, `flagman run` injects a lightweight lazy hook (`RUBYOPT=-rflagman_run_hook`) that activates only when a child loads Minitest 5 or 6, recording per-process completion JSON (`"evidence": "minitest_reporter"`) and ignoring spoofable stdout text. Non-Minitest Ruby processes (`rubocop`, `brakeman`, `rails setup`) pay zero overhead.
+- **`--strict-evidence`:** Fail closed if neither structured Minitest reporter evidence nor fresh JUnit XML was produced (rejects stdout-only output).
 - Environment variables: `FLAGMAN_RESULT_PATH` (default `tmp/flagman-result.json`), `FLAGMAN_JUNIT_GLOB`.
 - Writes on verified success (and deletes any stale result file before running):
 
 ```json
 {
   "schema": "flagman-result/v1",
-  "evidence": "minitest_stdout",
+  "evidence": "minitest_reporter",
   "tests_run": 1420,
   "wall_s": 84.12
 }
@@ -214,7 +217,7 @@ Every primitive is also available directly in Ruby (with bundled RBS type signat
 - `Flagman::ParallelSteps.around(ci, checks, alongside: "Tests: Rails") { |overlap| ... }`
 - `Flagman::TestIntegrityDiff.findings(diff_text, ceiling_files: [], language: :auto)`
 - `Flagman::SystemTestRerun.new(command: %w[bin/rails test:system]).call`
-- `Flagman::GateResult.new(command: %w[bin/ci], min_tests: 1, junit_glob: nil).call`
+- `Flagman::GateResult.new(command: %w[bin/ci], min_tests: 1, junit_glob: nil, strict_evidence: false).call`
 - `Flagman::TestShard.parse("1/4").select(files, weights: {})`
 - `Flagman::GateDatabasePrefix.for(runner_name:, run_id:, stem: "flagman_gate").to_s`
 
@@ -226,9 +229,11 @@ Every primitive is also available directly in Ruby (with bundled RBS type signat
 bundle install
 bundle exec rake test
 rbs -I sig validate
+steep check
+rubocop
 ```
 
-CI runs across **Ruby 3.2, 3.4, and 4.0** paired with both **Minitest 5 and Minitest 6**.
+CI runs across **Ruby 3.2, 3.4, and 4.0** paired with both **Minitest 5 and Minitest 6**, plus static type checking (`rbs` + `steep`) and linting (`rubocop`).
 
 ## License
 

@@ -40,9 +40,7 @@ module Flagman
 
       terminate_group(pid, signal: "TERM")
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + grace
-      while group_alive?(pid) && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
-        sleep 0.02
-      end
+      sleep 0.02 while group_alive?(pid) && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
       terminate_group(pid, signal: "KILL") if group_alive?(pid)
     end
 
@@ -73,7 +71,7 @@ module Flagman
         pid = Process.spawn(@env, *@command, **spawn_opts)
         write_io.close
 
-        forward = ->(sig) {
+        forward = lambda { |sig|
           interrupted_signal ||= sig
           self.class.terminate_group(pid, signal: sig)
         }
@@ -87,7 +85,7 @@ module Flagman
             output << chunk
             @out.write(chunk)
             @out.flush
-          rescue EOFError, IOError
+          rescue IOError
             break
           end
         end

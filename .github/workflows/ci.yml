@@ -49,3 +49,15 @@ jobs:
         with:
           ruby-version: "3.4"
       - run: rbs -I sig validate
+      - run: gem install --no-document steep && steep check
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: gem install --no-document rubocop && rubocop

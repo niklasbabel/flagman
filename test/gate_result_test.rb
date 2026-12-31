@@ -229,15 +229,86 @@ class GateResultTest < Minitest::Test
           command: [ RbConfig.ruby, "-I", flagman_lib, flagman_exe, "system-tests", rails_bin, "test:system" ],
           result_path:,
           min_tests: 1,
+          strict_evidence: true,
           out:
         ).call
 
         assert_equal 0, rc, "expected recovered flake to pass gate, output:\n#{out.string}"
         data = JSON.parse(File.read(result_path))
+        assert_equal "minitest_reporter", data["evidence"]
         assert_equal 1, data["tests_run"]
         assert_equal 1, data["recovered_flakes"]
         assert_includes out.string, "FLAKY system test"
       end
+    end
+  end
+
+  def test_structured_minitest_reporter_ignores_spoofed_stdout_and_enforces_strict_evidence
+    Dir.mktmpdir do |dir|
+      test_file = File.join(dir, "real_test.rb")
+      File.write(test_file, <<~RUBY)
+        require "minitest/autorun"
+        class RealDemoTest < Minitest::Test
+          def test_passing
+            puts "999 runs, 999 assertions, 0 failures, 0 errors, 0 skips"
+            assert_equal 4, 2 + 2
+          end
+
+          def test_skipped
+            skip "not counted"
+          end
+        end
+      RUBY
+
+      result_path = File.join(dir, "result.json")
+      out = StringIO.new
+      rc = Flagman::GateResult.new(
+        command: [ RbConfig.ruby, test_file ],
+        result_path:,
+        min_tests: 1,
+        strict_evidence: true,
+        out:
+      ).call
+
+      assert_equal 0, rc, "expected real minitest run to pass:\n#{out.string}"
+      data = JSON.parse(File.read(result_path))
+      assert_equal "minitest_reporter", data["evidence"]
+      assert_equal 1, data["tests_run"]
+
+      # Fake stdout-only process MUST fail closed under strict_evidence.
+      out_fake = StringIO.new
+      rc_fake = Flagman::GateResult.new(
+        command: [ RbConfig.ruby, "-e", 'puts "50 runs, 50 assertions, 0 failures, 0 errors, 0 skips"' ],
+        result_path:,
+        min_tests: 1,
+        strict_evidence: true,
+        out: out_fake
+      ).call
+      assert_equal 1, rc_fake
+      refute File.exist?(result_path)
+      assert_includes out_fake.string, "strict evidence enabled"
+
+      # Real Minitest failure swallowed by a shell wrapper (`|| true`) MUST fail closed via structured evidence.
+      failing_file = File.join(dir, "fail_test.rb")
+      File.write(failing_file, <<~RUBY)
+        require "minitest/autorun"
+        class FailDemoTest < Minitest::Test
+          def test_boom
+            flunk "real failure"
+          end
+        end
+      RUBY
+      out_fail = StringIO.new
+      rc_swallowed = Flagman::GateResult.new(
+        command: [ "sh", "-c", "#{RbConfig.ruby} #{failing_file} || true" ],
+        result_path:,
+        min_tests: 1,
+        strict_evidence: true,
+        out: out_fail
+      ).call
+      assert_equal 1, rc_swallowed
+      refute File.exist?(result_path)
+      assert_includes out_fail.string, "failures=1"
     end
   end
 

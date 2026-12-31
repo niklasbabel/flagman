@@ -140,7 +140,8 @@ module Flagman
       ?out: untyped,
       ?min_tests: Integer,
       ?timeout: Numeric?,
-      ?junit_glob: String?
+      ?junit_glob: String?,
+      ?strict_evidence: bool
     ) -> void
 
     def call: () -> Integer

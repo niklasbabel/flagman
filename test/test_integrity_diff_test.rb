@@ -154,7 +154,7 @@ class TestIntegrityDiffTest < Minitest::Test
 
     # Renaming AlphaTest -> BetaTest above context method + weak assertion with parens in message
     assert_includes by_path["test/models/context_rename_test.rb"], [ :removed_test_case, "AlphaTest#test_smoke" ]
-    assert by_path["test/models/context_rename_test.rb"].any? { |k, _| k == :weakened_assertion }
+    assert(by_path["test/models/context_rename_test.rb"].any? { |k, _| k == :weakened_assertion })
 
     # Swift standalone @Test deletion and @Test(.enabled(if: ok())) + @MainActor removal
     swift_removed = by_path["ios/AppTests/AttrTests.swift"].select { |k, _| k == :removed_test_case }.map(&:last)

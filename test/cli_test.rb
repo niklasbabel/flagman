@@ -61,6 +61,15 @@ class CLITest < Minitest::Test
       parsed_junit = JSON.parse(File.read(output_path))
       assert_equal "junit_xml", parsed_junit["evidence"]
       assert_equal 2, parsed_junit["tests_run"]
+
+      # --strict-evidence rejects stdout-only spoofing via CLI
+      rc_strict = Flagman::CLI.run(
+        [ "run", "--output", output_path, "--min-tests", "1", "--strict-evidence", "--",
+          RbConfig.ruby, "-e", 'puts "10 runs, 20 assertions, 0 failures, 0 errors, 0 skips"' ],
+        out: StringIO.new, err: StringIO.new
+      )
+      assert_equal 1, rc_strict
+      refute File.exist?(output_path)
     end
   end
 

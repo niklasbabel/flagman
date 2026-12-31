@@ -82,13 +82,15 @@ module Flagman
       min_tests = 0
       timeout = nil
       junit_glob = @env["FLAGMAN_JUNIT_GLOB"]
+      strict_evidence = false
       show_help = false
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: flagman run [--output PATH] [--min-tests N] [--junit GLOB] [--timeout SECS] -- <command ...>"
+        opts.banner = "Usage: flagman run [--output PATH] [--min-tests N] [--junit GLOB] [--strict-evidence] [--timeout SECS] -- <command ...>"
         opts.on("--output PATH", "--result-path PATH", "Where to write JSON result on success (default: #{GateResult::DEFAULT_RESULT_PATH})") { |p| result_path = p }
         opts.on("--min-tests N", Integer, "Fail closed if fewer than N non-skipped tests ran") { |n| min_tests = n }
-        opts.on("--junit GLOB", "Parse JUnit XML files matching GLOB instead of Minitest stdout (language-agnostic)") { |g| junit_glob = g }
+        opts.on("--junit GLOB", "Parse JUnit XML files matching GLOB instead of Minitest (language-agnostic)") { |g| junit_glob = g }
+        opts.on("--strict-evidence", "Refuse stdout-regex fallback; require structured Minitest reporter or JUnit XML evidence") { strict_evidence = true }
         opts.on("--timeout SECS", Float, "Optional wall-clock timeout in seconds") { |v| timeout = v }
         opts.on("-h", "--help", "Show help") { show_help = true }
       end
@@ -107,7 +109,7 @@ module Flagman
       raise ArgumentError, "--min-tests must be >= 0" if min_tests.negative?
       raise ArgumentError, "--timeout must be finite and positive" if timeout && (!timeout.finite? || !timeout.positive?)
 
-      GateResult.new(command: args, result_path:, out: @out, min_tests:, timeout:, junit_glob:).call
+      GateResult.new(command: args, result_path:, out: @out, min_tests:, timeout:, junit_glob:, strict_evidence:).call
     end
 
     def run_system_tests(args)
