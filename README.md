@@ -1,6 +1,7 @@
 # Flagman
 
 [![CI](https://github.com/niklasbabel/flagman/actions/workflows/ci.yml/badge.svg)](https://github.com/niklasbabel/flagman/actions/workflows/ci.yml)
+[![Gem Version](https://badge.fury.io/rb/flagman.svg)](https://rubygems.org/gems/flagman)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE.txt)
 [![Ruby >= 3.2](https://img.shields.io/badge/Ruby-%3E%3D%203.2-CC342D.svg)](https://www.ruby-lang.org/)
 
@@ -59,14 +60,16 @@ Test integrity: 1 finding(s).
 
 Add Flagman to your `Gemfile` (`development` and `test` only — zero production footprint):
 
-```ruby
-group :development, :test do
-  gem "flagman", github: "niklasbabel/flagman", tag: "v0.1.3", require: false
-end
+```bash
+bundle add flagman --group development,test --require=false
 ```
 
-```bash
-bundle install
+Or manually in your `Gemfile`:
+
+```ruby
+group :development, :test do
+  gem "flagman", require: false
+end
 ```
 
 > Requires **Ruby >= 3.2** and has **zero runtime dependencies**.
