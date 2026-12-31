@@ -35,7 +35,9 @@ module Flagman
     HEREDOC_OPENER = /<<[~-]?(["']?)([A-Z_][A-Z0-9_]*)\1/
     DIFF_HEADER = %r{\Adiff --git (?:"a/(.+)" "b/(.+)"|a/(.+) b/(.+))\z}
     RUBY_SCOPE = /\A(\s*)(?:class|module)\s+([A-Z][\w:]*)/
-    SWIFT_TEST_ATTR_ONLY = /\A\s*@Test\b(?:\([^)]*\))?\s*\z/
+    RUBY_END = /\A(\s*)end\b/
+    SWIFT_TEST_ATTR_ONLY = /\A\s*@Test\b/
+    SWIFT_ATTR_LINE = /\A\s*@[A-Za-z_]\w*/
     SWIFT_FUNC = /\A\s*(?:(?:public|internal|private|fileprivate|open)\s+)?func\s+(\w+)\s*\(/
 
     LANGUAGES = {
@@ -45,7 +47,7 @@ module Flagman
         test_case: /\A\s*(?:(?:test|it|specify)\s*\(?\s*(["'])(.+)\1|def\s+(test_\w+))/,
         skip: /(?:\A|\bdo)\s*(?:skip|pending)(?:\s+(?!=)|\(|;|\z)|\A\s*(?:xit|xspecify|xdescribe|xcontext)\b/,
         assertion: /\A\s*(?:assert|refute)\w*(?:\s|\()|\bexpect\s*\(/,
-        weak_assertion: /\A\s*(?:assert\s*\(?\s*true(?:\s*,\s*[^)]+)?\s*\)?|refute\s*\(?\s*false(?:\s*,\s*[^)]+)?\s*\)?)\s*(?:#.*)?\z/
+        weak_assertion: /\A\s*(?:assert(?:\s*\(\s*true(?:\s*,.*)?\)|\s+true(?:\s*,.*)?)|refute(?:\s*\(\s*false(?:\s*,.*)?\)|\s+false(?:\s*,.*)?))\s*(?:#.*)?\z/
       },
       js: {
         file_pattern: %r{(?:^|/)(?:[^/]+\.(?:test|spec)\.[cm]?[jt]sx?|__tests__/.+\.[cm]?[jt]sx?)\z},
@@ -207,8 +209,8 @@ module Flagman
       new_doc = nil
       old_pending_oracle = false
       new_pending_oracle = false
-      old_scope = nil
-      new_scope = nil
+      old_scope = []
+      new_scope = []
       old_pending_swift_test = false
       new_pending_swift_test = false
       in_hunk = false
@@ -257,9 +259,18 @@ module Flagman
         else
           old_scope = update_scope(old_scope, body, lang_name)
           new_scope = update_scope(new_scope, body, lang_name)
+          if lang_name == :ruby && !old_doc && !new_doc && scope_name(old_scope) != scope_name(new_scope)
+            raw = match_test_name(body, rules)
+            if raw
+              removed_cases << qualify_ruby_name(old_scope, raw)
+              added_cases << qualify_ruby_name(new_scope, raw)
+            end
+          end
           if lang_name == :swift
-            old_pending_swift_test = swift_attr_line?(body)
-            new_pending_swift_test = swift_attr_line?(body)
+            old_name, old_pending_swift_test = extract_test_name(body, rules, lang_name, old_scope, old_pending_swift_test)
+            new_name, new_pending_swift_test = extract_test_name(body, rules, lang_name, new_scope, new_pending_swift_test)
+            removed_cases << old_name if old_name && new_name.nil?
+            added_cases << new_name if new_name && old_name.nil?
           end
           if lang_name == :ruby
             old_doc, old_pending_oracle = heredoc_step(old_doc, body, old_pending_oracle)
@@ -276,25 +287,44 @@ module Flagman
       findings
     end
 
-    def update_scope(current_scope, body, lang_name)
-      return current_scope unless lang_name == :ruby
+    def update_scope(stack, body, lang_name)
+      return stack unless lang_name == :ruby
 
       if (m = body.match(RUBY_SCOPE))
-        m[2]
+        indent = m[1].length
+        next_stack = stack.reject { |entry_indent, _| entry_indent >= indent }
+        next_stack + [ [ indent, m[2] ] ]
+      elsif (m = body.match(RUBY_END))
+        indent = m[1].length
+        stack.reject { |entry_indent, _| entry_indent >= indent }
       else
-        current_scope
+        stack
       end
     end
 
+    def scope_name(stack)
+      return nil if stack.empty?
+
+      stack.map(&:last).join("::")
+    end
+
+    def qualify_ruby_name(stack, raw)
+      prefix = scope_name(stack)
+      prefix ? "#{prefix}##{raw}" : raw
+    end
+
     def swift_attr_line?(body)
-      body.match?(SWIFT_TEST_ATTR_ONLY)
+      body.match?(SWIFT_TEST_ATTR_ONLY) && !body.include?("func ")
     end
 
     def extract_test_name(body, rules, lang_name, scope, pending_swift_test)
       if lang_name == :swift
         return [ nil, true ] if swift_attr_line?(body)
-        if pending_swift_test && (m = body.match(SWIFT_FUNC))
-          return [ m[1], false ]
+        if pending_swift_test
+          return [ nil, true ] if body.strip.empty? || body.match?(SWIFT_ATTR_LINE)
+          if (m = body.match(SWIFT_FUNC))
+            return [ m[1], false ]
+          end
         end
         raw = match_test_name(body, rules)
         return [ raw, false ]
@@ -303,7 +333,7 @@ module Flagman
       raw = match_test_name(body, rules)
       return [ nil, false ] unless raw
 
-      qualified = lang_name == :ruby && scope ? "#{scope}##{raw}" : raw
+      qualified = lang_name == :ruby ? qualify_ruby_name(scope, raw) : raw
       [ qualified, false ]
     end
 

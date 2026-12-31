@@ -74,8 +74,8 @@ module Flagman
         attr_failures = 0
         attr_errors = 0
         stripped.scan(/<testsuites?\b(#{XML_ATTRS})>/i).each do |(attrs)|
-          attr_failures += attrs[/\bfailures=["'](\d+)["']/i, 1].to_i
-          attr_errors += attrs[/\berrors=["'](\d+)["']/i, 1].to_i
+          attr_failures += attrs[/\bfailures\s*=\s*["'](\d+)["']/i, 1].to_i
+          attr_errors += attrs[/\berrors\s*=\s*["'](\d+)["']/i, 1].to_i
         end
 
         case_count = 0
@@ -112,6 +112,7 @@ module Flagman
     def self.validate_xml_structure!(stripped, path)
       stack = []
       root_name = nil
+      root_count = 0
 
       stripped.scan(/<(\/?)([A-Za-z_][\w:.-]*)(#{XML_ATTRS})(\/?)>/m) do |closing, name, _attrs, self_closing|
         if !closing.empty?
@@ -119,13 +120,16 @@ module Flagman
 
           stack.pop
         else
-          root_name ||= name
+          if stack.empty?
+            root_count += 1
+            root_name ||= name
+          end
           stack.push(name) if self_closing.empty?
         end
       end
 
-      unless stack.empty? && %w[testsuite testsuites].include?(root_name&.downcase)
-        raise ArgumentError, "invalid JUnit XML (unbalanced tags or missing testsuite root): #{path}"
+      unless root_count == 1 && stack.empty? && %w[testsuite testsuites].include?(root_name&.downcase)
+        raise ArgumentError, "invalid JUnit XML (unbalanced tags, multiple roots, or missing testsuite root): #{path}"
       end
     end
 

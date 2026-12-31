@@ -134,8 +134,8 @@ class GateResultTest < Minitest::Test
       assert_equal "junit_xml", data["evidence"]
       assert_equal 2, data["tests_run"]
 
-      # Root <testsuites failures="1"> must fail closed
-      root_fail_xml = '<testsuites failures="1"><testsuite tests="1"><testcase name="a"/></testsuite></testsuites>'
+      # Root <testsuites failures = "1"> with whitespace around '=' must fail closed
+      root_fail_xml = '<testsuites failures = "1"><testsuite tests="1"><testcase name="a"/></testsuite></testsuites>'
       File.delete(xml_path)
       rc_root_fail = Flagman::GateResult.new(
         command: write_fresh_xml.call(root_fail_xml),
@@ -145,6 +145,19 @@ class GateResultTest < Minitest::Test
         out: StringIO.new
       ).call
       assert_equal 1, rc_root_fail
+      refute File.exist?(result_path)
+
+      # Multiple root XML elements must fail closed
+      two_roots_xml = '<testsuite tests="1"><testcase name="a"/></testsuite><testsuite tests="1"><testcase name="b"/></testsuite>'
+      File.delete(xml_path)
+      rc_two_roots = Flagman::GateResult.new(
+        command: write_fresh_xml.call(two_roots_xml),
+        result_path:,
+        min_tests: 1,
+        junit_glob: File.join(dir, "*.xml"),
+        out: StringIO.new
+      ).call
+      assert_equal 1, rc_two_roots
       refute File.exist?(result_path)
 
       # Mismatched XML tags must fail closed

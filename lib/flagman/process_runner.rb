@@ -64,11 +64,19 @@ module Flagman
       prev_int = nil
       prev_term = nil
 
+      interactive = ENV["FLAGMAN_INTERACTIVE"] == "1"
+      spawn_opts = { out: write_io, err: write_io, pgroup: true }
+      spawn_opts[:in] = File::NULL unless interactive
+      interrupted_signal = nil
+
       begin
-        pid = Process.spawn(@env, *@command, in: File::NULL, out: write_io, err: write_io, pgroup: true)
+        pid = Process.spawn(@env, *@command, **spawn_opts)
         write_io.close
 
-        forward = ->(sig) { self.class.terminate_group(pid, signal: sig) }
+        forward = ->(sig) {
+          interrupted_signal ||= sig
+          self.class.terminate_group(pid, signal: sig)
+        }
         prev_int = Signal.trap("INT") { forward.call("INT") }
         prev_term = Signal.trap("TERM") { forward.call("TERM") }
 
@@ -87,6 +95,11 @@ module Flagman
         loop do
           reaped, status = Process.wait2(pid, Process::WNOHANG)
           break if reaped
+
+          if interrupted_signal
+            status = reap_with_escalation(pid, grace: 0.5)
+            break
+          end
 
           if deadline && monotonic >= deadline
             timed_out = true
@@ -130,8 +143,8 @@ module Flagman
 
     private
 
-    def reap_with_escalation(pid)
-      deadline = monotonic + KILL_GRACE_SECONDS
+    def reap_with_escalation(pid, grace: KILL_GRACE_SECONDS)
+      deadline = monotonic + grace
       loop do
         reaped, status = Process.wait2(pid, Process::WNOHANG)
         return status if reaped

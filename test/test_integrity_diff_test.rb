@@ -105,6 +105,63 @@ class TestIntegrityDiffTest < Minitest::Test
     assert_includes by_path["web/src/__tests__/nested/cart.ts"], :removed_test_case
   end
 
+  def test_nested_ruby_helper_class_and_context_rename_and_swift_attr_variants
+    diff = <<~DIFF
+      diff --git a/test/models/helper_scope_test.rb b/test/models/helper_scope_test.rb
+      --- a/test/models/helper_scope_test.rb
+      +++ b/test/models/helper_scope_test.rb
+      @@ -1,6 +1,10 @@
+       class ATest < ActiveSupport::TestCase
+      +  class FakeClient
+      +    def ok? = true
+      +  end
+      -  test "does x" do
+      +  test "does x" do # touched
+           assert_equal 1, 1
+         end
+       end
+      diff --git a/test/models/context_rename_test.rb b/test/models/context_rename_test.rb
+      --- a/test/models/context_rename_test.rb
+      +++ b/test/models/context_rename_test.rb
+      @@ -1,5 +1,5 @@
+      -class AlphaTest < ActiveSupport::TestCase
+      +class BetaTest < ActiveSupport::TestCase
+         def test_smoke
+      +    assert true, "covered by foo()"
+           assert_equal 1, 1
+         end
+       end
+      diff --git a/ios/AppTests/AttrTests.swift b/ios/AppTests/AttrTests.swift
+      --- a/ios/AppTests/AttrTests.swift
+      +++ b/ios/AppTests/AttrTests.swift
+      @@ -1,12 +1,5 @@
+      -@Test
+       func disabledByRemovingAttr() {
+         #expect(1 == 1)
+       }
+      -@Test(.enabled(if: ok()))
+      -@MainActor
+      -func removedWithNestedParensAndActor() {
+      -  #expect(2 == 2)
+      -}
+    DIFF
+
+    findings = Flagman::TestIntegrityDiff.findings(diff)
+    by_path = findings.group_by(&:path).transform_values { |list| list.map { |f| [ f.kind, f.detail ] } }
+
+    # Adding a nested FakeClient class must NOT cause a false-red on ATest#does x
+    assert_nil by_path["test/models/helper_scope_test.rb"]
+
+    # Renaming AlphaTest -> BetaTest above context method + weak assertion with parens in message
+    assert_includes by_path["test/models/context_rename_test.rb"], [ :removed_test_case, "AlphaTest#test_smoke" ]
+    assert by_path["test/models/context_rename_test.rb"].any? { |k, _| k == :weakened_assertion }
+
+    # Swift standalone @Test deletion and @Test(.enabled(if: ok())) + @MainActor removal
+    swift_removed = by_path["ios/AppTests/AttrTests.swift"].select { |k, _| k == :removed_test_case }.map(&:last)
+    assert_includes swift_removed, "disabledByRemovingAttr"
+    assert_includes swift_removed, "removedWithNestedParensAndActor"
+  end
+
   def test_flags_deleted_ceiling_file_and_flat_yaml_ceiling_raise
     diff = <<~DIFF
       diff --git a/config/flat_ceilings.yml b/config/flat_ceilings.yml

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-31
+
+### Fixed
+
+- **JUnit XML strictness:** Accept whitespace around `=` in `failures = "1"` / `errors = "1"` attributes and reject malformed XML documents with multiple root elements.
+- **Ruby & Swift integrity precision:** Use an indentation-aware Ruby class/module scope stack so nested helper classes (`class FakeClient ... end`) do not cause false-red test removals while renaming `class AlphaTest` → `class BetaTest` above a context method is caught; catch deleting only a standalone `@Test` attribute above an unchanged Swift `func`, `@Test` with nested parentheses or intervening `@MainActor`, and Ruby `assert true, "covered by foo()"`.
+- **Nested supervisor cleanup & `FLAGMAN_INTERACTIVE=1`:** `Flagman::ProcessRunner` now escalates to `KILL` on its child process group when terminated by an outer supervisor timeout and honors `FLAGMAN_INTERACTIVE=1` consistently with `ParallelSteps`.
+
 ## [0.1.2] - 2026-12-31
 
 ### Fixed
