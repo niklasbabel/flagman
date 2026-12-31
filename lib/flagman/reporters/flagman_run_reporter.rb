@@ -16,6 +16,10 @@ module Flagman
     end
 
     def self.minitest_plugin_init(options)
+      if @instance && Minitest.reporter.respond_to?(:reporters) && Minitest.reporter.reporters.include?(@instance)
+        return @instance
+      end
+
       @instance = new(options[:io], options)
       Minitest.reporter << @instance
     end
@@ -80,7 +84,9 @@ module Flagman
   end
 end
 
-if ENV["FLAGMAN_RUN_EVIDENCE_DIR"] && !ENV["FLAGMAN_RUN_EVIDENCE_DIR"].empty?
+if ENV["FLAGMAN_RUN_EVIDENCE_DIR"] && !ENV["FLAGMAN_RUN_EVIDENCE_DIR"].empty? &&
+   !Flagman::RunEvidenceReporter.instance_variable_defined?(:@registered)
+  Flagman::RunEvidenceReporter.instance_variable_set(:@registered, true)
   if Minitest.respond_to?(:register_plugin)
     Minitest.register_plugin(Flagman::RunEvidenceReporter)
   else

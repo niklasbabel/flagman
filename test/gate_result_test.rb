@@ -309,6 +309,41 @@ class GateResultTest < Minitest::Test
       assert_equal 1, rc_swallowed
       refute File.exist?(result_path)
       assert_includes out_fail.string, "failures=1"
+
+      # Bootsnap-style Kernel#alias_method require hook resolving absolute .../minitest.rb paths
+      # MUST NOT raise NoMethodError and MUST still emit structured minitest_reporter evidence.
+      bootsnap_sim = File.join(dir, "bootsnap_sim_test.rb")
+      File.write(bootsnap_sim, <<~RUBY)
+        module Kernel
+          alias_method :require_without_sim_bootsnap, :require
+          def require(path)
+            if path == "minitest/autorun"
+              resolved = $LOAD_PATH.map { |d| File.join(d, "minitest/autorun.rb") }.find { |p| File.file?(p) }
+              return require_without_sim_bootsnap(resolved) if resolved
+            end
+            require_without_sim_bootsnap(path)
+          end
+          private :require
+        end
+        require "minitest/autorun"
+        class BootsnapSimTest < Minitest::Test
+          def test_ok
+            assert_equal 3, 1 + 2
+          end
+        end
+      RUBY
+      out_bs = StringIO.new
+      rc_bs = Flagman::GateResult.new(
+        command: [ RbConfig.ruby, bootsnap_sim ],
+        result_path:,
+        min_tests: 1,
+        strict_evidence: true,
+        out: out_bs
+      ).call
+      assert_equal 0, rc_bs, "expected Bootsnap-style require hook to pass:\n#{out_bs.string}"
+      bs_data = JSON.parse(File.read(result_path))
+      assert_equal "minitest_reporter", bs_data["evidence"]
+      assert_equal 1, bs_data["tests_run"]
     end
   end
 

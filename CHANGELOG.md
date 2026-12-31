@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-31
+
+### Fixed
+
+- **Bootsnap & Bundler/Ruby 4.0 compatibility for structured Minitest evidence:** Added official Minitest 5 & 6 plugin discovery (`lib/minitest/flagman_run_evidence_plugin.rb`, complete no-op outside `flagman run`) and replaced `Kernel.prepend` in `flagman_run_hook.rb` with `Kernel#alias` (matching Bootsnap and RubyGems' own `require` chain) with idempotent reporter registration, so `flagman run --strict-evidence` works seamlessly under Rails 8.1 + Bootsnap + Zeitwerk + Bundler + Ruby 4.0 as well as standalone scripts.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
