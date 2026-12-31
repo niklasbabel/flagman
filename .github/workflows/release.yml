@@ -27,3 +27,4 @@ jobs:
       - uses: rubygems/release-gem@v1
         with:
           setup-trusted-publisher: true
+          owner: "260666"
