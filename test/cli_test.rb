@@ -52,9 +52,9 @@ class CLITest < Minitest::Test
       assert_equal 9, parsed["tests_run"]
 
       xml_path = File.join(dir, "report.xml")
-      File.write(xml_path, '<testsuite tests="2"><testcase name="a"/><testcase name="b"/></testsuite>')
       rc_junit = Flagman::CLI.run(
-        [ "run", "--output", output_path, "--min-tests", "2", "--junit", xml_path, "--", "true" ],
+        [ "run", "--output", output_path, "--min-tests", "2", "--junit", xml_path, "--",
+          RbConfig.ruby, "-e", "File.write(#{xml_path.inspect}, '<testsuite tests=\"2\"><testcase name=\"a\"/><testcase name=\"b\"/></testsuite>')" ],
         out: StringIO.new, err: StringIO.new
       )
       assert_equal 0, rc_junit

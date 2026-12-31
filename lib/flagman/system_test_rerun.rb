@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "securerandom"
 require "tmpdir"
 require_relative "process_runner"
 
@@ -8,13 +9,18 @@ module Flagman
   # One retry for at most MAX_RERUN failed Minitest system tests. A passing
   # retry is reported loudly as a flake (not silent success); crashes, timeouts,
   # incomplete runs, signals, and skips never clear a failure.
+  #
+  # When invoked inside `flagman run`, writes a structured recovery record to
+  # `FLAGMAN_RUN_EVIDENCE_DIR` so recovered flakes are accounted for without
+  # trusting spoofable stdout text.
   class SystemTestRerun
     MAX_RERUN = 5
     ANNOTATION_TITLE = "Flaky system test"
     SYSTEM_LOCATION = %r{\Atest/system/(?:[\w-]+/)*[\w-]+_test\.rb:[1-9]\d*\z}
     FILTER_FLAGS = %w[-n --name -i --include].freeze
+    EVIDENCE_DIR_ENV = "FLAGMAN_RUN_EVIDENCE_DIR"
 
-    Failure = Struct.new(:name, :location) do
+    Failure = Struct.new(:name, :location, :code) do
       def to_s = "#{name} #{location}"
     end
 
@@ -36,7 +42,7 @@ module Flagman
       return failure_exit(first_attempt, "system tests: incomplete execution, timeout, crash or non-test failure, not rerun") unless first
 
       failed = first.select { |result| %w[F E].include?(result["code"]) }
-        .map { |result| Failure.new(result["name"], result["location"]) }
+        .map { |result| Failure.new(result["name"], result["location"], result["code"]) }
       return 0 if failed.empty?
       return red("system tests: #{failed.size} failed, more than #{@max_rerun}, not rerun") if failed.size > @max_rerun
       return red("system tests: failed test has no safe system-test location, not rerun") unless failed.all? { |failure| SYSTEM_LOCATION.match?(failure.location.to_s) }
@@ -52,14 +58,34 @@ module Flagman
       return failure_exit(rerun_attempt, "system tests: incomplete or invalid rerun, original failures remain: #{failed.join(', ')}") unless rerun
 
       passing = rerun.select { |result| result["code"] == "." }.map { |result| result["name"] }
-      failed.select { |failure| passing.include?(failure.name) }.each { |failure| report(failure) }
+      recovered = failed.select { |failure| passing.include?(failure.name) }
+      recovered.each { |failure| report(failure) }
       still = failed.reject { |failure| passing.include?(failure.name) }
-      return 0 if still.empty?
+      if still.empty?
+        write_recovery_evidence(recovered, rerun)
+        return 0
+      end
 
       red("system tests: still red on the rerun: #{still.join(', ')}")
     end
 
     private
+
+    def write_recovery_evidence(recovered, rerun_results)
+      dir = @env[EVIDENCE_DIR_ENV].to_s
+      return if dir.empty? || !File.directory?(dir) || File.symlink?(dir)
+
+      payload = {
+        "schema" => "flagman-rerun-recovery/v1",
+        "recovered_failures" => recovered.count { |f| f.code == "F" },
+        "recovered_errors" => recovered.count { |f| f.code == "E" },
+        "rerun_tests_run" => rerun_results.count { |r| r["code"] != "S" }
+      }
+      target = File.join(dir, "recovery-#{Process.pid}-#{SecureRandom.hex(6)}.json")
+      File.write(target, JSON.generate(payload))
+    rescue SystemCallError
+      nil
+    end
 
     # Preserve caller's launcher prefix AND trailing runner options (e.g. `--seed`),
     # replacing `test:system` with `test <files>` and stripping any prior filter flags.

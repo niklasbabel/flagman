@@ -4,20 +4,24 @@ require "fileutils"
 require "json"
 require "pathname"
 require "tempfile"
+require "tmpdir"
 require_relative "process_runner"
 
 module Flagman
   # Wraps a CI command (e.g. `bin/ci`, `npm test`, `pytest`), streams its output
   # live, owns the child process group (forwarding INT/TERM and enforcing
-  # wall-clock deadlines), verifies executed non-skipped tests via JUnit XML or
-  # Minitest summaries (failing closed on reported failures/errors or zero work),
-  # and atomically writes a structured JSON result file on success.
+  # wall-clock deadlines), verifies executed non-skipped tests via fresh JUnit XML
+  # or Minitest summaries (accounting for structured flake recoveries from
+  # `flagman system-tests`, and failing closed on unrecovered failures/errors or
+  # zero work), and atomically writes a structured JSON result file on success.
   class GateResult
     DEFAULT_RESULT_PATH = "tmp/flagman-result.json"
     SCHEMA = "flagman-result/v1"
+    EVIDENCE_DIR_ENV = "FLAGMAN_RUN_EVIDENCE_DIR"
     ANSI_ESCAPE = /\e\[[0-9;]*[A-Za-z]/
     MINITEST_SUMMARY = /^\s*(\d+)\s+runs,\s+(\d+)\s+assertions,\s+(\d+)\s+failures,\s+(\d+)\s+errors,\s+(\d+)\s+skips\s*$/
     SYSTEM_ROOT_SYMLINKS = %w[/var /tmp /etc].freeze
+    XML_ATTRS = /(?:[^>"'\/]|\/(?!>)|"[^"]*"|'[^']*')*/
 
     Summary = Data.define(:tests_run, :failures, :errors, :skips, :evidence)
 
@@ -49,8 +53,10 @@ module Flagman
     end
 
     # Pure-stdlib JUnit XML parser (no rexml dependency, safe under Ruby 3.2-4.0
-    # Bundler isolation). Validates XML root, counts non-skipped <testcase> items,
-    # and aggregates failures/errors from both attributes and child tags.
+    # Bundler isolation). Validates balanced XML tag nesting, root element,
+    # quoted attributes (including `>` inside quotes), non-skipped <testcase>
+    # counts, and failures/errors from both <testsuites>/<testsuite> attributes
+    # and <failure>/<error> child elements.
     def self.parse_junit_files(paths)
       files = Array(paths).map(&:to_s).select { |p| File.file?(p) }.sort
       raise ArgumentError, "no JUnit XML files matched" if files.empty?
@@ -62,17 +68,14 @@ module Flagman
 
       files.each do |path|
         xml = File.read(path, encoding: "UTF-8")
-        # Strip XML comments and CDATA contents so literal `<failure` inside logs isn't misread.
-        stripped = xml.gsub(/<!--.*?-->/m, "").gsub(/<!\[CDATA\[.*?\]\]>/m, "")
-        unless stripped.match?(/<testsuites?\b/i) && stripped.match?(/<\/testsuites?>/i)
-          raise ArgumentError, "invalid JUnit XML (missing testsuite root): #{path}"
-        end
+        stripped = strip_xml_non_tags(xml)
+        validate_xml_structure!(stripped, path)
 
-        suite_failures = 0
-        suite_errors = 0
-        stripped.scan(/<testsuite\b([^>]*)>/i).each do |(attrs)|
-          suite_failures += attrs[/\bfailures=["'](\d+)["']/i, 1].to_i
-          suite_errors += attrs[/\berrors=["'](\d+)["']/i, 1].to_i
+        attr_failures = 0
+        attr_errors = 0
+        stripped.scan(/<testsuites?\b(#{XML_ATTRS})>/i).each do |(attrs)|
+          attr_failures += attrs[/\bfailures=["'](\d+)["']/i, 1].to_i
+          attr_errors += attrs[/\berrors=["'](\d+)["']/i, 1].to_i
         end
 
         case_count = 0
@@ -81,9 +84,9 @@ module Flagman
         case_errors = 0
 
         # Self-closing <testcase .../>
-        stripped.scan(/<testcase\b[^>]*\/>/i) { case_count += 1 }
+        stripped.scan(/<testcase\b#{XML_ATTRS}\/>/i) { case_count += 1 }
         # Block <testcase ...>...</testcase>
-        stripped.scan(/<testcase\b[^>]*>(.*?)<\/testcase>/im).each do |(inner)|
+        stripped.scan(/<testcase\b#{XML_ATTRS}>(.*?)<\/testcase>/im).each do |(inner)|
           case_count += 1
           case_skips += 1 if inner.match?(/<skipped\b/i)
           case_failures += 1 if inner.match?(/<failure\b/i)
@@ -92,11 +95,38 @@ module Flagman
 
         tests_run += [ case_count - case_skips, 0 ].max
         skips += case_skips
-        failures += [ case_failures, suite_failures ].max
-        errors += [ case_errors, suite_errors ].max
+        failures += [ case_failures, attr_failures ].max
+        errors += [ case_errors, attr_errors ].max
       end
 
       Summary.new(tests_run:, failures:, errors:, skips:, evidence: "junit_xml")
+    end
+
+    def self.strip_xml_non_tags(xml)
+      xml.gsub(/<!--.*?-->/m, "")
+        .gsub(/<!\[CDATA\[.*?\]\]>/m, "")
+        .gsub(/<\?.*?\?>/m, "")
+        .gsub(/<!DOCTYPE[^>]*>/im, "")
+    end
+
+    def self.validate_xml_structure!(stripped, path)
+      stack = []
+      root_name = nil
+
+      stripped.scan(/<(\/?)([A-Za-z_][\w:.-]*)(#{XML_ATTRS})(\/?)>/m) do |closing, name, _attrs, self_closing|
+        if !closing.empty?
+          raise ArgumentError, "invalid JUnit XML (unexpected closing </#{name}>): #{path}" if stack.empty? || stack.last != name
+
+          stack.pop
+        else
+          root_name ||= name
+          stack.push(name) if self_closing.empty?
+        end
+      end
+
+      unless stack.empty? && %w[testsuite testsuites].include?(root_name&.downcase)
+        raise ArgumentError, "invalid JUnit XML (unbalanced tags or missing testsuite root): #{path}"
+      end
     end
 
     def self.validate_safe_path!(path)
@@ -160,53 +190,103 @@ module Flagman
       safe_path = @result_path && !@result_path.empty? ? self.class.validate_safe_path!(@result_path) : nil
       File.delete(safe_path) if safe_path && File.exist?(safe_path)
 
+      before_junit = @junit_glob ? snapshot_junit_files(@junit_glob) : {}
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      run_result = ProcessRunner.run(@command, out: @out, timeout: @timeout)
-      wall_s = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
 
-      if run_result.timed_out
-        @out.puts "\nflagman run: command exceeded timeout (#{@timeout}s)"
-        return 124
+      Dir.mktmpdir("flagman-run-evidence-") do |evidence_dir|
+        run_result = ProcessRunner.run(@command, env: { EVIDENCE_DIR_ENV => evidence_dir }, out: @out, timeout: @timeout)
+        wall_s = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
+
+        if run_result.timed_out
+          @out.puts "\nflagman run: command exceeded timeout (#{@timeout}s)"
+          return 124
+        end
+
+        return run_result.exit_code unless run_result.exit_code.zero?
+
+        summary, recovered = evaluate_evidence(run_result.output, before_junit:, evidence_dir:)
+        return 1 if summary.nil?
+
+        if summary.failures.positive? || summary.errors.positive?
+          @out.puts "\nflagman run: test summary reported failures=#{summary.failures}, errors=#{summary.errors} despite exit 0"
+          return 1
+        end
+
+        if @min_tests.positive? && summary.tests_run < @min_tests
+          @out.puts "\nflagman run: zero-work guard failed (tests_run=#{summary.tests_run} < min_tests=#{@min_tests})"
+          return 1
+        end
+
+        if safe_path
+          payload = {
+            "schema" => SCHEMA,
+            "evidence" => summary.evidence,
+            "tests_run" => summary.tests_run,
+            "wall_s" => wall_s
+          }
+          payload["recovered_flakes"] = recovered if recovered.positive?
+          self.class.write_atomic(safe_path, payload)
+        end
+        0
       end
-
-      return run_result.exit_code unless run_result.exit_code.zero?
-
-      summary = evaluate_evidence(run_result.output)
-      return 1 if summary.nil?
-
-      if summary.failures.positive? || summary.errors.positive?
-        @out.puts "\nflagman run: test summary reported failures=#{summary.failures}, errors=#{summary.errors} despite exit 0"
-        return 1
-      end
-
-      if @min_tests.positive? && summary.tests_run < @min_tests
-        @out.puts "\nflagman run: zero-work guard failed (tests_run=#{summary.tests_run} < min_tests=#{@min_tests})"
-        return 1
-      end
-
-      if safe_path
-        self.class.write_atomic(safe_path, {
-          "schema" => SCHEMA,
-          "evidence" => summary.evidence,
-          "tests_run" => summary.tests_run,
-          "wall_s" => wall_s
-        })
-      end
-      0
     end
 
     private
 
-    def evaluate_evidence(output)
+    def snapshot_junit_files(glob)
+      Dir.glob(glob).each_with_object({}) do |path, map|
+        next unless File.file?(path) && !File.symlink?(path)
+
+        st = File.stat(path)
+        map[path] = [ st.mtime.to_i, st.mtime.nsec, st.size, st.ino ]
+      rescue Errno::ENOENT
+        nil
+      end
+    end
+
+    def read_recovered_evidence(evidence_dir)
+      recovered_failures = 0
+      recovered_errors = 0
+      rerun_tests_run = 0
+
+      Dir.glob(File.join(evidence_dir, "*.json")).sort.each do |path|
+        next unless File.file?(path) && !File.symlink?(path)
+
+        data = JSON.parse(File.read(path))
+        next unless data.is_a?(Hash) && data["schema"] == "flagman-rerun-recovery/v1"
+
+        recovered_failures += [ data["recovered_failures"].to_i, 0 ].max
+        recovered_errors += [ data["recovered_errors"].to_i, 0 ].max
+        rerun_tests_run += [ data["rerun_tests_run"].to_i, 0 ].max
+      rescue JSON::ParserError, Errno::ENOENT
+        nil
+      end
+
+      [ recovered_failures, recovered_errors, rerun_tests_run ]
+    end
+
+    def evaluate_evidence(output, before_junit:, evidence_dir:)
       if @junit_glob
-        matches = Dir.glob(@junit_glob).select { |p| File.file?(p) && !File.symlink?(p) }
-        self.class.parse_junit_files(matches)
+        after_junit = snapshot_junit_files(@junit_glob)
+        fresh = after_junit.select { |path, sig| before_junit[path] != sig }.keys.sort
+        raise ArgumentError, "no fresh JUnit XML files written during this run (stale reports are rejected)" if fresh.empty?
+
+        [ self.class.parse_junit_files(fresh), 0 ]
       else
-        self.class.parse_minitest(output)
+        raw = self.class.parse_minitest(output)
+        rec_f, rec_e, rerun_runs = read_recovered_evidence(evidence_dir)
+        adjusted = Summary.new(
+          tests_run: [ raw.tests_run - rerun_runs, 0 ].max,
+          failures: [ raw.failures - rec_f, 0 ].max,
+          errors: [ raw.errors - rec_e, 0 ].max,
+          skips: raw.skips,
+          evidence: raw.evidence
+        )
+        [ adjusted, rec_f + rec_e ]
       end
     rescue ArgumentError => e
       @out.puts "\nflagman run: #{e.message}"
-      nil
+      [ nil, 0 ]
     end
   end
 end

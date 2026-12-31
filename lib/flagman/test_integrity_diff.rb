@@ -34,6 +34,9 @@ module Flagman
     SNAPSHOT_OPENER = /\b(?:assert_equal|assert_projection_text)\b\s*\(?\s*<<[~-]?["']?(\w+)["']?/
     HEREDOC_OPENER = /<<[~-]?(["']?)([A-Z_][A-Z0-9_]*)\1/
     DIFF_HEADER = %r{\Adiff --git (?:"a/(.+)" "b/(.+)"|a/(.+) b/(.+))\z}
+    RUBY_SCOPE = /\A(\s*)(?:class|module)\s+([A-Z][\w:]*)/
+    SWIFT_TEST_ATTR_ONLY = /\A\s*@Test\b(?:\([^)]*\))?\s*\z/
+    SWIFT_FUNC = /\A\s*(?:(?:public|internal|private|fileprivate|open)\s+)?func\s+(\w+)\s*\(/
 
     LANGUAGES = {
       ruby: {
@@ -42,10 +45,10 @@ module Flagman
         test_case: /\A\s*(?:(?:test|it|specify)\s*\(?\s*(["'])(.+)\1|def\s+(test_\w+))/,
         skip: /(?:\A|\bdo)\s*(?:skip|pending)(?:\s+(?!=)|\(|;|\z)|\A\s*(?:xit|xspecify|xdescribe|xcontext)\b/,
         assertion: /\A\s*(?:assert|refute)\w*(?:\s|\()|\bexpect\s*\(/,
-        weak_assertion: /\A\s*(?:assert\s*\(?\s*true\s*\)?|refute\s*\(?\s*false\s*\)?)\s*(?:#.*)?\z/
+        weak_assertion: /\A\s*(?:assert\s*\(?\s*true(?:\s*,\s*[^)]+)?\s*\)?|refute\s*\(?\s*false(?:\s*,\s*[^)]+)?\s*\)?)\s*(?:#.*)?\z/
       },
       js: {
-        file_pattern: %r{(?:^|/)(?:[^/]+\.(?:test|spec)\.[cm]?[jt]sx?|__tests__/[^/]+\.[cm]?[jt]sx?)\z},
+        file_pattern: %r{(?:^|/)(?:[^/]+\.(?:test|spec)\.[cm]?[jt]sx?|__tests__/.+\.[cm]?[jt]sx?)\z},
         helper_pattern: nil,
         test_case: /\A\s*(?:test|it)\s*\(\s*(["'`])(.+?)\1/,
         skip: /\b(?:test|it|describe)\.(?:skip|fixme|todo)\s*\(|\A\s*(?:xit|xtest|xdescribe)\s*\(/,
@@ -71,10 +74,10 @@ module Flagman
       swift: {
         file_pattern: %r{(?:Tests?|Spec)\.swift\z},
         helper_pattern: nil,
-        test_case: /\A\s*(?:func\s+(test\w+)\s*\(|@Test\b[^\n]*?\bfunc\s+(\w+)\s*\()/,
+        test_case: /\A\s*(?:(?:public|internal|private|fileprivate|open)\s+)?(?:func\s+(test\w+)\s*\(|@Test\b[^\n]*?\bfunc\s+(\w+)\s*\()/,
         skip: /\bXCTSkip\s*\(|\.\s*disabled\s*\(/,
-        assertion: /\b(?:#expect|#require|XCTAssert\w*)\s*\(/,
-        weak_assertion: /\b(?:#expect|XCTAssert)\s*\(\s*true\s*\)/
+        assertion: /(?:(?<![\w#])(?:#expect|#require)|\bXCTAssert\w*)\s*\(/,
+        weak_assertion: /(?:(?<![\w#])#expect|\bXCTAssert(?:True)?)\s*\(\s*true(?:\s*,[^)]*)?\s*\)/
       }
     }.freeze
 
@@ -86,8 +89,8 @@ module Flagman
 
     def self.unacknowledged(findings, pr_body)
       clean_body = pr_body.to_s.gsub(/<!--.*?-->/m, "")
-      test_acknowledged = clean_body.scan(ACKNOWLEDGEMENT).map(&:first)
-      gate_acknowledged = clean_body.scan(GATE_ACKNOWLEDGEMENT).map(&:first)
+      test_acknowledged = clean_body.scan(ACKNOWLEDGEMENT).map { |m| m.first.delete_prefix("./") }
+      gate_acknowledged = clean_body.scan(GATE_ACKNOWLEDGEMENT).map { |m| m.first.delete_prefix("./") }
 
       findings.select do |finding|
         if TEST_FAILING_KINDS.include?(finding.kind)
@@ -125,7 +128,7 @@ module Flagman
 
     def initialize(diff_text, ceiling_files: [], language: :auto)
       @diff_text = diff_text
-      @ceiling_files = Array(ceiling_files).map(&:to_s)
+      @ceiling_files = Array(ceiling_files).map { |p| p.to_s.delete_prefix("./") }
       @language = language.to_sym
       unless SUPPORTED_LANGUAGES.include?(@language)
         raise ArgumentError, "unsupported language #{@language.inspect} (expected one of #{SUPPORTED_LANGUAGES.join(', ')})"
@@ -204,6 +207,10 @@ module Flagman
       new_doc = nil
       old_pending_oracle = false
       new_pending_oracle = false
+      old_scope = nil
+      new_scope = nil
+      old_pending_swift_test = false
+      new_pending_swift_test = false
       in_hunk = false
 
       lines.each do |line|
@@ -211,24 +218,27 @@ module Flagman
           in_hunk = true
           old_doc = new_doc = nil
           old_pending_oracle = new_pending_oracle = false
+          old_pending_swift_test = new_pending_swift_test = false
           next
         end
         next unless in_hunk
 
         body = line[1..].to_s
         if line.start_with?("+")
+          new_scope = update_scope(new_scope, body, lang_name)
           if lang_name == :ruby && old_doc&.last == :oracle && body.strip != old_doc.first
             findings << Finding.new(:changed_oracle, path, "added inside ORACLE heredoc #{old_doc.first}: #{body.strip}")
           end
           unless new_doc
             findings << Finding.new(:added_skip, path, body.strip) if body.match?(rules[:skip])
             findings << Finding.new(:weakened_assertion, path, body.strip) if rules[:weak_assertion] && body.match?(rules[:weak_assertion])
-            name = test_name(body, rules)
+            name, new_pending_swift_test = extract_test_name(body, rules, lang_name, new_scope, new_pending_swift_test)
             added_cases << name if name
             net_assertions -= 1 if body.match?(rules[:assertion])
           end
           new_doc, new_pending_oracle = heredoc_step(new_doc, body, new_pending_oracle) if lang_name == :ruby
         elsif line.start_with?("-")
+          old_scope = update_scope(old_scope, body, lang_name)
           if lang_name == :ruby && old_doc
             if old_doc.last == :snapshot && body.strip != old_doc.first
               findings << Finding.new(:changed_snapshot, path, "removed inside heredoc #{old_doc.first}: #{body.strip}")
@@ -239,25 +249,69 @@ module Flagman
             if lang_name == :ruby && (oracle = body.match(ORACLE_ASSIGNMENT))
               findings << Finding.new(:changed_oracle, path, "#{oracle[1]} modified: #{body.strip}")
             end
-            name = test_name(body, rules)
+            name, old_pending_swift_test = extract_test_name(body, rules, lang_name, old_scope, old_pending_swift_test)
             removed_cases << name if name
             net_assertions += 1 if body.match?(rules[:assertion])
           end
           old_doc, old_pending_oracle = heredoc_step(old_doc, body, old_pending_oracle) if lang_name == :ruby
-        elsif lang_name == :ruby
-          old_doc, old_pending_oracle = heredoc_step(old_doc, body, old_pending_oracle)
-          new_doc, new_pending_oracle = heredoc_step(new_doc, body, new_pending_oracle)
+        else
+          old_scope = update_scope(old_scope, body, lang_name)
+          new_scope = update_scope(new_scope, body, lang_name)
+          if lang_name == :swift
+            old_pending_swift_test = swift_attr_line?(body)
+            new_pending_swift_test = swift_attr_line?(body)
+          end
+          if lang_name == :ruby
+            old_doc, old_pending_oracle = heredoc_step(old_doc, body, old_pending_oracle)
+            new_doc, new_pending_oracle = heredoc_step(new_doc, body, new_pending_oracle)
+          end
         end
       end
 
-      # Compare removed vs added cases strictly within this file section so
-      # deleting AlphaTest#test_smoke cannot be masked by adding BetaTest#test_smoke.
       (removed_cases.uniq - added_cases).each do |name|
         findings << Finding.new(:removed_test_case, path, name)
       end
 
       findings << Finding.new(:removed_assertions, path, "net #{net_assertions} assertion(s) removed") if net_assertions.positive?
       findings
+    end
+
+    def update_scope(current_scope, body, lang_name)
+      return current_scope unless lang_name == :ruby
+
+      if (m = body.match(RUBY_SCOPE))
+        m[2]
+      else
+        current_scope
+      end
+    end
+
+    def swift_attr_line?(body)
+      body.match?(SWIFT_TEST_ATTR_ONLY)
+    end
+
+    def extract_test_name(body, rules, lang_name, scope, pending_swift_test)
+      if lang_name == :swift
+        return [ nil, true ] if swift_attr_line?(body)
+        if pending_swift_test && (m = body.match(SWIFT_FUNC))
+          return [ m[1], false ]
+        end
+        raw = match_test_name(body, rules)
+        return [ raw, false ]
+      end
+
+      raw = match_test_name(body, rules)
+      return [ nil, false ] unless raw
+
+      qualified = lang_name == :ruby && scope ? "#{scope}##{raw}" : raw
+      [ qualified, false ]
+    end
+
+    def match_test_name(body, rules)
+      match = body.match(rules[:test_case])
+      return nil unless match
+
+      match.captures.compact.last
     end
 
     def heredoc_step(doc, body, pending_oracle)
@@ -362,13 +416,6 @@ module Flagman
         end
       end
       map
-    end
-
-    def test_name(body, rules)
-      match = body.match(rules[:test_case])
-      return nil unless match
-
-      match.captures.compact.last
     end
   end
 end

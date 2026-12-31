@@ -55,7 +55,54 @@ class TestIntegrityDiffTest < Minitest::Test
     removed = findings.select { |f| f.kind == :removed_test_case }
     assert_equal 1, removed.size
     assert_equal "test/models/alpha_test.rb", removed.first.path
-    assert_equal "test_smoke", removed.first.detail
+    assert_equal "AlphaTest#test_smoke", removed.first.detail
+  end
+
+  def test_same_file_class_scope_and_swift_jest_and_ruby_edge_cases
+    diff = <<~DIFF
+      diff --git a/test/models/multi_test.rb b/test/models/multi_test.rb
+      --- a/test/models/multi_test.rb
+      +++ b/test/models/multi_test.rb
+      @@ -1,8 +1,8 @@
+       class AlphaTest < ActiveSupport::TestCase
+      -  def test_smoke
+      -    assert_equal 1, 1
+      -  end
+       end
+       class BetaTest < ActiveSupport::TestCase
+      +  def test_smoke
+      +    assert true, "always ok"
+      +  end
+       end
+      diff --git a/ios/AppTests/SyncTests.swift b/ios/AppTests/SyncTests.swift
+      --- a/ios/AppTests/SyncTests.swift
+      +++ b/ios/AppTests/SyncTests.swift
+      @@ -1,6 +1,4 @@
+      -@Test
+      -func oldSync() {
+      -  #expect(1 == 1)
+      -}
+       @Test func keepsPassing() {
+      +  #expect(true)
+      +  XCTAssertTrue(true)
+       }
+      diff --git a/web/src/__tests__/nested/cart.ts b/web/src/__tests__/nested/cart.ts
+      --- a/web/src/__tests__/nested/cart.ts
+      +++ b/web/src/__tests__/nested/cart.ts
+      @@ -1,3 +1,1 @@
+      -test("checks cart", () => {
+      -  expect(1).toBe(1)
+      -})
+    DIFF
+
+    findings = Flagman::TestIntegrityDiff.findings(diff, ceiling_files: [ "./config/ceilings.yml" ])
+    by_path = findings.group_by(&:path).transform_values { |list| list.map(&:kind) }
+
+    assert_includes by_path["test/models/multi_test.rb"], :removed_test_case
+    assert_includes by_path["test/models/multi_test.rb"], :weakened_assertion
+    assert_includes by_path["ios/AppTests/SyncTests.swift"], :removed_test_case
+    assert_includes by_path["ios/AppTests/SyncTests.swift"], :weakened_assertion
+    assert_includes by_path["web/src/__tests__/nested/cart.ts"], :removed_test_case
   end
 
   def test_flags_deleted_ceiling_file_and_flat_yaml_ceiling_raise

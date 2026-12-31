@@ -153,7 +153,7 @@ module Flagman
         opts.on("--base-ref REF", "Default base ref when FLAGMAN_DIFF_BASE/CI_DIFF_BASE is unset (default: origin/main)") { |v| base_ref = v }
         opts.on("--lang LANG", "Language rules: auto, ruby, js, python, go, swift (default: auto)") { |v| language = v.to_sym }
         opts.on("--path PATH", "Limit diff inspection to specific path(s) (repeatable; default: whole repo)") { |p| paths << p }
-        opts.on("--ceiling-file PATH", "Additional gate ceiling file to guard (repeatable)") { |p| ceiling_files << p }
+        opts.on("--ceiling-file PATH", "Additional gate ceiling file to guard (repeatable)") { |p| ceiling_files << p.delete_prefix("./") }
         opts.on("-h", "--help", "Show help") { show_help = true }
       end
       parser.parse!(args)

@@ -87,17 +87,34 @@ class GateResultTest < Minitest::Test
     end
   end
 
-  def test_junit_xml_evidence_counts_non_skipped_and_fails_on_failures_or_missing_files
+  def test_junit_xml_evidence_counts_fresh_reports_and_rejects_stale_invalid_or_failed_reports
     Dir.mktmpdir do |dir|
       xml_path = File.join(dir, "junit.xml")
       result_path = File.join(dir, "result.json")
 
-      # Passing suite with 1 skipped test and CDATA containing `<failure>` text (not a real failure tag)
-      File.write(xml_path, <<~XML)
+      # Stale pre-existing JUnit XML must NEVER certify a zero-work command.
+      File.write(xml_path, '<testsuite tests="1"><testcase name="old"/></testsuite>')
+      rc_stale = Flagman::GateResult.new(
+        command: [ "true" ],
+        result_path:,
+        min_tests: 1,
+        junit_glob: File.join(dir, "*.xml"),
+        out: StringIO.new
+      ).call
+      assert_equal 1, rc_stale
+      refute File.exist?(result_path)
+      File.delete(xml_path)
+
+      # Fresh passing suite with `>` in quoted name, 1 skipped test, and CDATA `<failure>` text
+      write_fresh_xml = lambda do |content|
+        [ RbConfig.ruby, "-e", "File.write(#{xml_path.inspect}, #{content.inspect})" ]
+      end
+
+      good_xml = <<~XML
         <?xml version="1.0" encoding="UTF-8"?>
-        <testsuites>
+        <testsuites failures="0" errors="0">
           <testsuite name="api" tests="3" failures="0" errors="0" skipped="1">
-            <testcase name="test_one"/>
+            <testcase name="a > b"/>
             <testcase name="test_two"><system-out><![CDATA[<failure>not real</failure>]]></system-out></testcase>
             <testcase name="test_three"><skipped message="later"/></testcase>
           </testsuite>
@@ -105,7 +122,7 @@ class GateResultTest < Minitest::Test
       XML
 
       rc = Flagman::GateResult.new(
-        command: [ "true" ],
+        command: write_fresh_xml.call(good_xml),
         result_path:,
         min_tests: 1,
         junit_glob: File.join(dir, "*.xml"),
@@ -117,21 +134,30 @@ class GateResultTest < Minitest::Test
       assert_equal "junit_xml", data["evidence"]
       assert_equal 2, data["tests_run"]
 
-      # Failing JUnit XML must fail closed even when command exited 0
-      File.write(xml_path, <<~XML)
-        <testsuite name="api" tests="1" failures="1" errors="0">
-          <testcase name="test_broken"><failure message="boom"/></testcase>
-        </testsuite>
-      XML
-
-      rc_fail = Flagman::GateResult.new(
-        command: [ "true" ],
+      # Root <testsuites failures="1"> must fail closed
+      root_fail_xml = '<testsuites failures="1"><testsuite tests="1"><testcase name="a"/></testsuite></testsuites>'
+      File.delete(xml_path)
+      rc_root_fail = Flagman::GateResult.new(
+        command: write_fresh_xml.call(root_fail_xml),
         result_path:,
         min_tests: 1,
         junit_glob: File.join(dir, "*.xml"),
         out: StringIO.new
       ).call
-      assert_equal 1, rc_fail
+      assert_equal 1, rc_root_fail
+      refute File.exist?(result_path)
+
+      # Mismatched XML tags must fail closed
+      bad_xml = '<testsuite tests="1"><testcase name="a"></testsuite>'
+      File.delete(xml_path)
+      rc_bad = Flagman::GateResult.new(
+        command: write_fresh_xml.call(bad_xml),
+        result_path:,
+        min_tests: 1,
+        junit_glob: File.join(dir, "*.xml"),
+        out: StringIO.new
+      ).call
+      assert_equal 1, rc_bad
       refute File.exist?(result_path)
 
       # Unmatched glob must fail closed
@@ -143,6 +169,62 @@ class GateResultTest < Minitest::Test
         out: StringIO.new
       ).call
       assert_equal 1, rc_missing
+    end
+  end
+
+  def test_wrapped_flagman_system_tests_recovers_flaky_test_cleanly
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        FileUtils.mkdir_p("test/system")
+        marker = File.join(dir, "failed_once")
+        File.write("test/system/flaky_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          class FlakyDemoTest < Minitest::Test
+            def test_recovers
+              unless File.exist?(#{marker.inspect})
+                File.write(#{marker.inspect}, "1")
+                flunk "transient flake"
+              end
+              assert_equal 2, 1 + 1
+            end
+          end
+        RUBY
+
+        # Minimal fake `bin/rails` launcher supporting both `test:system` and `test <file> --name/--include <filter>`
+        FileUtils.mkdir_p("bin")
+        rails_bin = File.join(dir, "bin/rails")
+        File.write(rails_bin, <<~RUBY)
+          #!#{RbConfig.ruby}
+          cmd = ARGV.shift
+          if cmd == "test:system"
+            exec(RbConfig.ruby, "test/system/flaky_test.rb", *ARGV)
+          elsif cmd == "test"
+            file = ARGV.shift
+            exec(RbConfig.ruby, file, *ARGV)
+          else
+            abort "unexpected rails subcommand: \#{cmd}"
+          end
+        RUBY
+        File.chmod(0o755, rails_bin)
+
+        flagman_exe = File.expand_path("../exe/flagman", __dir__)
+        flagman_lib = File.expand_path("../lib", __dir__)
+        result_path = File.join(dir, "tmp", "flagman-result.json")
+        out = StringIO.new
+
+        rc = Flagman::GateResult.new(
+          command: [ RbConfig.ruby, "-I", flagman_lib, flagman_exe, "system-tests", rails_bin, "test:system" ],
+          result_path:,
+          min_tests: 1,
+          out:
+        ).call
+
+        assert_equal 0, rc, "expected recovered flake to pass gate, output:\n#{out.string}"
+        data = JSON.parse(File.read(result_path))
+        assert_equal 1, data["tests_run"]
+        assert_equal 1, data["recovered_flakes"]
+        assert_includes out.string, "FLAKY system test"
+      end
     end
   end
 

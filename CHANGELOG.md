@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-31
+
+### Fixed
+
+- **Recovered flaky system tests inside `flagman run`:** `Flagman::SystemTestRerun` now writes a structured recovery record into `flagman run`'s private `FLAGMAN_RUN_EVIDENCE_DIR` when a flaky test passes on rerun, so `flagman run --min-tests 1 -- flagman system-tests ...` passes cleanly and records `"recovered_flakes"` without double-counting reruns or trusting spoofable stdout.
+- **Strict, fresh-only JUnit XML parsing:** `flagman run --junit GLOB` now rejects stale pre-existing XML files not written/updated during the current run, validates balanced XML tag nesting, inspects `<testsuites failures="..." errors="...">` root attributes, and handles `>` inside quoted `<testcase name="...">` attributes.
+- **Multi-language & Ruby integrity edge cases:** Fixed Swift `#expect(true)` / `#require` / `XCTAssertTrue(true)` detection and multi-line `@Test\nfunc` removal, Ruby `assert true, "msg"` and same-file class-scoped test removal (`AlphaTest#test_smoke` vs `BetaTest#test_smoke`), nested Jest `__tests__/**` paths, and `./` normalization on `--ceiling-file`.
+- **Zero orphaned processes on TTY:** `Flagman::ParallelSteps` and `Flagman::ProcessRunner` now isolate process groups with `in: File::NULL` by default (preventing both TTY `SIGTTIN` hangs and orphaned grandchildren); set `FLAGMAN_INTERACTIVE=1` for local interactive `debugger` runs.
+- Granted `contents: write` in `.github/workflows/release.yml` so `rubygems/release-gem@v1` can push new release tags cleanly.
+
 ## [0.1.1] - 2026-12-31
 
 ### Added

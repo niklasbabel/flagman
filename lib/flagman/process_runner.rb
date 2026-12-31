@@ -65,7 +65,7 @@ module Flagman
       prev_term = nil
 
       begin
-        pid = Process.spawn(@env, *@command, out: write_io, err: write_io, pgroup: true)
+        pid = Process.spawn(@env, *@command, in: File::NULL, out: write_io, err: write_io, pgroup: true)
         write_io.close
 
         forward = ->(sig) { self.class.terminate_group(pid, signal: sig) }

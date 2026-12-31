@@ -53,8 +53,11 @@ module Flagman
     class Failure < Struct[untyped]
       attr_accessor name: String
       attr_accessor location: String
+      attr_accessor code: String
       def to_s: () -> String
     end
+
+    EVIDENCE_DIR_ENV: String
 
     def initialize: (
       command: Array[String],
@@ -109,9 +112,11 @@ module Flagman
   class GateResult
     DEFAULT_RESULT_PATH: String
     SCHEMA: String
+    EVIDENCE_DIR_ENV: String
     ANSI_ESCAPE: Regexp
     MINITEST_SUMMARY: Regexp
     SYSTEM_ROOT_SYMLINKS: Array[String]
+    XML_ATTRS: Regexp
 
     class Summary < Data
       attr_reader tests_run: Integer
@@ -124,6 +129,8 @@ module Flagman
     def self.parse_minitest: (String output) -> Summary
     def self.parse_tests_run: (String output) -> Integer
     def self.parse_junit_files: (Array[String] paths) -> Summary
+    def self.strip_xml_non_tags: (String xml) -> String
+    def self.validate_xml_structure!: (String stripped, String path) -> void
     def self.validate_safe_path!: (String path) -> String
     def self.write_atomic: (String path, Hash[String, untyped] payload) -> void
 

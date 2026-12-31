@@ -61,7 +61,7 @@ Add Flagman to your `Gemfile` (`development` and `test` only — zero production
 
 ```ruby
 group :development, :test do
-  gem "flagman", github: "niklasbabel/flagman", tag: "v0.1.1", require: false
+  gem "flagman", github: "niklasbabel/flagman", tag: "v0.1.2", require: false
 end
 ```
 

@@ -97,10 +97,12 @@ module Flagman
       display = argv.join(" ")
       ci.heading title, display, type: :title
       started_at = monotonic
-      # Keep interactive TTY input working for local `debugger` runs while
-      # isolating process groups in CI / non-TTY runs for clean cancellation.
-      isolate_pgroup = !$stdin.tty? || !ENV["CI"].to_s.empty?
-      pid = spawn_command(argv, pgroup: isolate_pgroup)
+      # Isolate process groups by default so fast-fail and cleanup never leave
+      # orphaned grandchildren (even in a local terminal). Opt into shared TTY
+      # stdin for interactive `debugger` runs via FLAGMAN_INTERACTIVE=1.
+      isolate_pgroup = ENV["FLAGMAN_INTERACTIVE"] != "1"
+      spawn_opts = isolate_pgroup ? { in: File::NULL, pgroup: true } : { pgroup: false }
+      pid = spawn_command(argv, **spawn_opts)
       reaped_pid = false
       stopped_by = nil
       status = nil
@@ -191,7 +193,7 @@ module Flagman
       step[:output] = File.join(step[:dir], "output")
       io = File.open(step[:output], "w")
       step[:started_at] = monotonic
-      pid = spawn_command(step[:argv], out: io, err: io, pgroup: true)
+      pid = spawn_command(step[:argv], in: File::NULL, out: io, err: io, pgroup: true)
       step[:pid] = pid
       step[:spawned_pid] = pid
       step[:waiter] = start_waiter(step, pid)
