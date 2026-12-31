@@ -2,17 +2,15 @@
 
 require "fileutils"
 require "tmpdir"
+require_relative "process_runner"
 
 module Flagman
-  # Runs independent CI checks (RuboCop, Brakeman, Bundler/Importmap audit,
-  # `flagman integrity`) in parallel alongside a long step such as `Tests: Rails`,
-  # and kills the long step immediately when any overlapped check fails.
+  # Runs independent CI checks (RuboCop, Brakeman, `flagman integrity`, etc.)
+  # in parallel alongside a long step such as `Tests: Rails`, and kills the
+  # long step immediately when any overlapped check fails.
   #
-  # Printed "passed in" lines stay each command's own duration; the gate's wall
-  # clock is the outer Continuous Integration line.
-  #
-  # Steps may be passed as `[title, "shell command"]` or `[title, "bin/cmd", "--flag"]`
-  # (preserving argv boundaries when multiple command args are given).
+  # Compatible with Rails 8.1 (`ci.results` as booleans) and Rails main/8.2
+  # (`ci.results` as `[ok, title]` pairs).
   class ParallelSteps
     class Overlap
       def initialize(runner, ci)
@@ -84,9 +82,11 @@ module Flagman
 
       @recorded = true
       join_waiters
+      cleanup_step_groups
       @steps.each { |step| replay(ci, step) }
     ensure
       stop_unreaped
+      cleanup_step_groups
       cleanup_files
     end
 
@@ -97,7 +97,10 @@ module Flagman
       display = argv.join(" ")
       ci.heading title, display, type: :title
       started_at = monotonic
-      pid = spawn_command(argv, pgroup: true)
+      # Keep interactive TTY input working for local `debugger` runs while
+      # isolating process groups in CI / non-TTY runs for clean cancellation.
+      isolate_pgroup = !$stdin.tty? || !ENV["CI"].to_s.empty?
+      pid = spawn_command(argv, pgroup: isolate_pgroup)
       reaped_pid = false
       stopped_by = nil
       status = nil
@@ -110,17 +113,18 @@ module Flagman
 
         if (failed = first_failed_step)
           stopped_by = failed
-          terminate_group(pid)
-          status = wait_status(pid, 5)
-          terminate_group(pid, signal: "KILL")
+          terminate_target(pid, isolate_pgroup, signal: "TERM")
+          status = wait_status(pid, 5, isolate_pgroup)
+          terminate_target(pid, isolate_pgroup, signal: "KILL")
           reaped_pid = true
           break
         end
         sleep 0.05
       end
+      ProcessRunner.cleanup_group(pid) if isolate_pgroup
       elapsed = self.class.elapsed_text(monotonic - started_at)
       ok = stopped_by.nil? && status&.success? == true
-      ci.results << ok
+      record_result(ci, ok, title)
       line = if stopped_by
         "❌ #{title} stopped after #{elapsed}: #{stopped_by[:title]} failed"
       else
@@ -128,12 +132,17 @@ module Flagman
       end
       ci.echo("\n#{line}", type: ok ? :success : :error)
       ok
+    rescue Errno::ENOENT, Errno::EACCES => e
+      record_result(ci, false, title)
+      ci.echo("\n❌ #{title} failed: cannot execute #{argv.first.inspect}: #{e.message}", type: :error)
+      false
     ensure
       if pid && !reaped_pid
-        terminate_group(pid)
-        wait_status(pid, 0.2)
-        terminate_group(pid, signal: "KILL")
+        terminate_target(pid, isolate_pgroup, signal: "TERM")
+        wait_status(pid, 0.2, isolate_pgroup)
+        terminate_target(pid, isolate_pgroup, signal: "KILL")
       end
+      ProcessRunner.cleanup_group(pid) if pid && isolate_pgroup
     end
 
     def stop
@@ -142,19 +151,37 @@ module Flagman
       @stopped = true
       terminate_unreaped("TERM")
       join_waiters_with_timeout(0.2)
-      @steps.each { |step| terminate_group(step[:spawned_pid], signal: "KILL") if step[:spawned_pid] }
+      @steps.each { |step| ProcessRunner.terminate_group(step[:spawned_pid], signal: "KILL") if step[:spawned_pid] }
       @steps.each { |step| step[:waiter]&.join }
+      cleanup_step_groups
     ensure
       cleanup_files
     end
 
     private
 
-    def spawn_command(argv, **opts)
-      if argv.length == 1
-        Process.spawn(argv.first, **opts)
+    def record_result(ci, ok, title)
+      if pair_results?(ci)
+        ci.results << [ ok, title ]
       else
-        Process.spawn(*argv, **opts)
+        ci.results << ok
+      end
+    end
+
+    def pair_results?(ci)
+      first = ci.results.first
+      return true if first.is_a?(Array)
+      return false unless first.nil?
+
+      ci.respond_to?(:group)
+    end
+
+    def spawn_command(argv, pgroup: true, **opts)
+      spawn_opts = pgroup ? opts.merge(pgroup: true) : opts
+      if argv.length == 1
+        Process.spawn(argv.first, **spawn_opts)
+      else
+        Process.spawn(*argv, **spawn_opts)
       end
     end
 
@@ -176,12 +203,14 @@ module Flagman
       Thread.new do
         _reaped, status = Process.wait2(pid)
         elapsed = monotonic - step[:started_at]
+        ProcessRunner.cleanup_group(pid)
         @mutex.synchronize do
           step[:status] = status
           step[:elapsed] = elapsed
           step[:reaped] = true
         end
       rescue Errno::ECHILD
+        ProcessRunner.cleanup_group(pid)
         @mutex.synchronize { step[:reaped] = true }
       end
     end
@@ -201,12 +230,18 @@ module Flagman
       end
     end
 
+    def cleanup_step_groups
+      @steps.each do |step|
+        ProcessRunner.cleanup_group(step[:spawned_pid]) if step[:spawned_pid]
+      end
+    end
+
     def terminate_unreaped(signal)
       @steps.each do |step|
         pid = @mutex.synchronize { step[:reaped] ? nil : step[:pid] }
         next if pid.nil?
 
-        terminate_group(pid, signal:)
+        ProcessRunner.terminate_group(pid, signal:)
       end
     end
 
@@ -218,7 +253,7 @@ module Flagman
       end
     end
 
-    def wait_status(pid, kill_after)
+    def wait_status(pid, kill_after, isolate_pgroup)
       return Process.wait2(pid).last unless kill_after
 
       deadline = monotonic + kill_after
@@ -229,9 +264,19 @@ module Flagman
 
         sleep 0.05
       end
-      terminate_group(pid, signal: "KILL")
+      terminate_target(pid, isolate_pgroup, signal: "KILL")
       Process.wait2(pid).last
     rescue Errno::ECHILD
+      nil
+    end
+
+    def terminate_target(pid, isolate_pgroup, signal: "TERM")
+      if isolate_pgroup
+        ProcessRunner.terminate_group(pid, signal:)
+      else
+        Process.kill(signal, pid)
+      end
+    rescue Errno::ESRCH, Errno::EPERM
       nil
     end
 
@@ -241,21 +286,15 @@ module Flagman
       $stdout.write(body) if body && !body.empty?
       status, elapsed = @mutex.synchronize { [ step[:status], step[:elapsed] ] }
       unless status && elapsed
-        ci.results << false
+        record_result(ci, false, step[:title])
         ci.echo("\n❌ #{step[:title]} failed: process disappeared before it could be reaped", type: :error)
         return
       end
 
       ok = status.success? == true
-      ci.results << ok
+      record_result(ci, ok, step[:title])
       line = "#{ok ? "✅" : "❌"} #{step[:title]} #{ok ? "passed" : "failed"} in #{self.class.elapsed_text(elapsed)}"
       ci.echo("\n#{line}", type: ok ? :success : :error)
-    end
-
-    def terminate_group(pid, signal: "TERM")
-      Process.kill(signal, -pid)
-    rescue Errno::ESRCH
-      nil
     end
 
     def stop_unreaped

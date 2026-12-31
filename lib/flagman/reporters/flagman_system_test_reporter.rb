@@ -101,27 +101,31 @@ module Flagman
 
       File.write(
         ENV.fetch("FLAGMAN_SYSTEM_TEST_REPORT"),
-        JSON.generate(selected: @selected, results: @results, complete: @complete == true)
+        JSON.generate(
+          minitest_major: Minitest::VERSION.to_i,
+          selected: @selected,
+          results: @results,
+          complete: @complete == true
+        )
       )
     end
 
     private
 
-    # Minitest 6 provides `Runnable.filter_runnable_methods(options)`;
-    # Minitest 5 uses `Runnable.runnable_methods` + `options[:filter]` / `options[:exclude]`.
+    # Minitest 6 provides `Runnable.filter_runnable_methods(options)`.
+    # Minitest 5 checks `filter === method_name || filter === "#{suite}##{method_name}"`
+    # where `/.../` compiles to Regexp and a plain String stays an exact String match.
     def filtered_methods_for(suite)
       return suite.filter_runnable_methods(options) if suite.respond_to?(:filter_runnable_methods)
 
       methods = suite.runnable_methods
-      filter = options[:filter]
-      exclude = options[:exclude]
-      filter_re = compile_filter(filter)
-      exclude_re = compile_filter(exclude)
+      filter_matcher = compile_filter(options[:filter])
+      exclude_matcher = compile_filter(options[:exclude])
 
       methods.select do |method_name|
         full = "#{suite.name}##{method_name}"
-        matched = filter_re.nil? || filter_re === method_name || filter_re === full
-        excluded = !exclude_re.nil? && (exclude_re === method_name || exclude_re === full)
+        matched = filter_matcher.nil? || filter_matcher === method_name || filter_matcher === full
+        excluded = !exclude_matcher.nil? && (exclude_matcher === method_name || exclude_matcher === full)
         matched && !excluded
       end
     end
@@ -130,10 +134,11 @@ module Flagman
       return nil if pattern.nil?
       return pattern if pattern.is_a?(Regexp)
 
-      if pattern.is_a?(String) && pattern =~ %r{\A/(.*)/\z}
+      str = pattern.to_s
+      if str =~ %r{\A/(.*)/\z}
         Regexp.new(Regexp.last_match(1))
       else
-        Regexp.new(Regexp.escape(pattern.to_s))
+        str
       end
     end
   end

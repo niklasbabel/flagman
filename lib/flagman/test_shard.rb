@@ -51,9 +51,15 @@ module Flagman
       unique_files = Array(files).map(&:to_s).uniq.sort
       buckets = Array.new(@count) { { weight: 0.0, files: [] } }
 
+      # Never mix duration weights (seconds) with raw byte sizes for new files.
+      # When duration weights are supplied, unweighted files default to the median weight.
+      default_weight = median_weight(validated_weights)
+
       weighted = unique_files.map do |path|
         w = if validated_weights.key?(path)
           validated_weights[path]
+        elsif default_weight
+          default_weight
         elsif File.file?(path)
           [ File.size(path).to_f, 1.0 ].max
         else
@@ -73,6 +79,16 @@ module Flagman
 
     def select(files, weights: {})
       partition(files, weights:)[@index - 1]
+    end
+
+    private
+
+    def median_weight(validated_weights)
+      return nil if validated_weights.empty?
+
+      sorted = validated_weights.values.sort
+      mid = sorted.length / 2
+      sorted.length.odd? ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2.0
     end
   end
 end

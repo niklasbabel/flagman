@@ -6,14 +6,14 @@ Gem::Specification.new do |spec|
   spec.name = "flagman"
   spec.version = Flagman::VERSION
   spec.authors = [ "Niklas Babel" ]
-  spec.summary = "The honest CI gate: fast-fail parallel checks, crash-safe flaky reruns, and zero-cheating test integrity."
+  spec.summary = "The honest CI gate: zero-cheating test integrity, JUnit/Minitest zero-work verification, fast-fail parallel Rails CI, and crash-safe flaky reruns."
   spec.description = <<~DESC.strip
-    Pure-Ruby, zero-runtime-dependency CI gate toolkit built for Rails 8+ and
-    Minitest today, with a clean CLI designed to keep AI coding agents and fast
-    teams honest. Provides fast-failing parallel CI step overlap for config/ci.rb,
-    crash-safe flaky system-test reruns (Minitest 5 & 6), PR test-integrity diff
-    guards, zero-work gate result verification, deterministic test sharding, and
-    PostgreSQL 63-byte-safe per-runner database prefixes.
+    Pure-Ruby, zero-runtime-dependency CI gate toolkit. Provides multi-language
+    PR test-integrity diff guards (Ruby, JS/TS, Python, Go, Swift), zero-work
+    and JUnit XML / Minitest gate verification with strict timeout and process-group
+    supervision, fast-failing parallel CI step overlap for Rails 8.1+ config/ci.rb,
+    crash-safe flaky Minitest 5/6 system-test reruns, deterministic test sharding,
+    and PostgreSQL 63-byte-safe per-runner database prefixes.
   DESC
   spec.homepage = "https://github.com/niklasbabel/flagman"
   spec.license = "MIT"

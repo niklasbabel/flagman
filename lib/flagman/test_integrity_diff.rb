@@ -1,33 +1,87 @@
 # frozen_string_literal: true
 
 module Flagman
-  # Classifies the test/ and optional gate-ceiling parts of a pull request's
-  # unified diff. Plain Ruby, zero Rails boot cost.
+  # Classifies test and gate-ceiling changes in a pull request's unified diff.
+  # Pure Ruby, zero runtime dependencies.
   #
-  # Fails when a diff deletes or renames away a test file, removes a test case,
-  # adds `skip`, weakens a snapshot/ORACLE_* constant, or raises a configured
-  # ceiling file without an explicit PR body acknowledgement:
-  #   Test change: test/models/x_test.rb — reason
-  #   Gate change: path/to/ceiling.yml — owner approved reason
+  # Supports Ruby (Minitest & RSpec), JavaScript/TypeScript (Jest/Vitest/Playwright),
+  # Python (pytest/unittest), Go (`*_test.go`), and Swift (Swift Testing/XCTest).
+  #
+  # Fails when a diff deletes or moves away a test file, removes a test case,
+  # adds a skip/disable marker, trivializes an assertion (`assert true`),
+  # weakens a snapshot/ORACLE_* constant, or raises/deletes a configured ceiling
+  # file without an explicit PR body acknowledgement:
+  #   Test change: <path> — <reason>
+  #   Gate change: <path> — <reason>
   class TestIntegrityDiff
     Finding = Data.define(:kind, :path, :detail)
 
-    TEST_FAILING_KINDS = %i[deleted_test_file removed_test_case added_skip changed_snapshot changed_oracle].freeze
-    GATE_FAILING_KINDS = %i[raised_ceiling].freeze
+    TEST_FAILING_KINDS = %i[
+      deleted_test_file
+      removed_test_case
+      added_skip
+      weakened_assertion
+      changed_snapshot
+      changed_oracle
+    ].freeze
+    GATE_FAILING_KINDS = %i[raised_ceiling deleted_ceiling_file].freeze
     FAILING_KINDS = (TEST_FAILING_KINDS + GATE_FAILING_KINDS).freeze
 
     ACKNOWLEDGEMENT = /^\s*(?:(?:[-*+]|\d+\.)\s+)?(?:\*\*)?Test change:(?:\*\*)?\s*`?([^\s`]+)`?\s*[—–-]+\s*(\S.*?)\s*$/
     GATE_ACKNOWLEDGEMENT = /^\s*(?:(?:[-*+]|\d+\.)\s+)?(?:\*\*)?Gate change:(?:\*\*)?\s*`?([^\s`]+)`?\s*[—–-]+\s*(\S.*?)\s*$/
-    TEST_CASE = /\A\s*(?:test\s*\(?\s*(["'])(.+)\1|def\s+(test_\w+))/
-    SKIP = /(?:\A|\bdo)\s*skip(?:\s+(?!=)|\(|;|\z)/
-    ASSERTION = /\A\s*(?:assert|refute)\w*(?:\s|\()/
+
     ORACLE_ASSIGNMENT = /\A\s*(ORACLE_[A-Z0-9_]*)\s*=/
     SNAPSHOT_OPENER = /\b(?:assert_equal|assert_projection_text)\b\s*\(?\s*<<[~-]?["']?(\w+)["']?/
     HEREDOC_OPENER = /<<[~-]?(["']?)([A-Z_][A-Z0-9_]*)\1/
     DIFF_HEADER = %r{\Adiff --git (?:"a/(.+)" "b/(.+)"|a/(.+) b/(.+))\z}
 
-    def self.findings(diff_text, ceiling_files: [])
-      new(diff_text.to_s, ceiling_files:).findings
+    LANGUAGES = {
+      ruby: {
+        file_pattern: %r{\A(?:test/.+_test\.rb|spec/.+_spec\.rb)\z},
+        helper_pattern: %r{\A(?:test|spec)/.+\.rb\z},
+        test_case: /\A\s*(?:(?:test|it|specify)\s*\(?\s*(["'])(.+)\1|def\s+(test_\w+))/,
+        skip: /(?:\A|\bdo)\s*(?:skip|pending)(?:\s+(?!=)|\(|;|\z)|\A\s*(?:xit|xspecify|xdescribe|xcontext)\b/,
+        assertion: /\A\s*(?:assert|refute)\w*(?:\s|\()|\bexpect\s*\(/,
+        weak_assertion: /\A\s*(?:assert\s*\(?\s*true\s*\)?|refute\s*\(?\s*false\s*\)?)\s*(?:#.*)?\z/
+      },
+      js: {
+        file_pattern: %r{(?:^|/)(?:[^/]+\.(?:test|spec)\.[cm]?[jt]sx?|__tests__/[^/]+\.[cm]?[jt]sx?)\z},
+        helper_pattern: nil,
+        test_case: /\A\s*(?:test|it)\s*\(\s*(["'`])(.+?)\1/,
+        skip: /\b(?:test|it|describe)\.(?:skip|fixme|todo)\s*\(|\A\s*(?:xit|xtest|xdescribe)\s*\(/,
+        assertion: /\b(?:expect|assert)\s*[.(]/,
+        weak_assertion: /\bexpect\s*\(\s*true\s*\)\s*\.to(?:Be|Equal)\s*\(\s*true\s*\)/
+      },
+      python: {
+        file_pattern: %r{(?:^|/)(?:test_[^/]+|[^/]+_test)\.py\z},
+        helper_pattern: nil,
+        test_case: /\A\s*(?:async\s+)?def\s+(test_\w+)\s*\(/,
+        skip: /@(?:pytest\.mark\.skip|pytest\.mark\.xfail|unittest\.skip)\b|\bpytest\.skip\s*\(/,
+        assertion: /\A\s*assert\b|\bself\.assert\w+\s*\(/,
+        weak_assertion: /\A\s*assert\s+True\s*(?:#.*)?\z/
+      },
+      go: {
+        file_pattern: %r{_test\.go\z},
+        helper_pattern: nil,
+        test_case: /\A\s*func\s+(Test\w+)\s*\(/,
+        skip: /\bt\.(?:Skip|Skipf|SkipNow)\s*\(/,
+        assertion: /\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|require\.|assert\.)/,
+        weak_assertion: /\A\s*_\s*=\s*true\s*\z/
+      },
+      swift: {
+        file_pattern: %r{(?:Tests?|Spec)\.swift\z},
+        helper_pattern: nil,
+        test_case: /\A\s*(?:func\s+(test\w+)\s*\(|@Test\b[^\n]*?\bfunc\s+(\w+)\s*\()/,
+        skip: /\bXCTSkip\s*\(|\.\s*disabled\s*\(/,
+        assertion: /\b(?:#expect|#require|XCTAssert\w*)\s*\(/,
+        weak_assertion: /\b(?:#expect|XCTAssert)\s*\(\s*true\s*\)/
+      }
+    }.freeze
+
+    SUPPORTED_LANGUAGES = ([ :auto ] + LANGUAGES.keys).freeze
+
+    def self.findings(diff_text, ceiling_files: [], language: :auto)
+      new(diff_text.to_s, ceiling_files:, language:).findings
     end
 
     def self.unacknowledged(findings, pr_body)
@@ -63,25 +117,23 @@ module Flagman
         lines << "Add one line per path in the PR body: Test change: <path> — <reason>"
       end
       if open.any? { |finding| GATE_FAILING_KINDS.include?(finding.kind) }
-        lines << "A gate ceiling or backlog was raised without an explicit owner-approved reason."
+        lines << "A gate ceiling file was raised or deleted without an explicit owner-approved reason."
         lines << "Add one line per path in the PR body: Gate change: <path> — <reason>"
       end
       [ lines.join("\n"), open.any? ? 1 : 0 ]
     end
 
-    def initialize(diff_text, ceiling_files: [])
+    def initialize(diff_text, ceiling_files: [], language: :auto)
       @diff_text = diff_text
       @ceiling_files = Array(ceiling_files).map(&:to_s)
+      @language = language.to_sym
+      unless SUPPORTED_LANGUAGES.include?(@language)
+        raise ArgumentError, "unsupported language #{@language.inspect} (expected one of #{SUPPORTED_LANGUAGES.join(', ')})"
+      end
     end
 
     def findings
-      @removed_cases = []
-      @added_cases = []
-      findings = sections.flat_map { |section| section_findings(section) }
-      @removed_cases.reject { |_, name| @added_cases.include?(name) }.uniq.each do |path, name|
-        findings << Finding.new(:removed_test_case, path, name)
-      end
-      findings
+      sections.flat_map { |section| section_findings(section) }
     end
 
     private
@@ -102,27 +154,51 @@ module Flagman
       sections
     end
 
+    def active_languages
+      @language == :auto ? LANGUAGES : { @language => LANGUAGES.fetch(@language) }
+    end
+
+    def detect_test_language(path)
+      return nil if path.to_s.empty?
+
+      active_languages.each do |name, rules|
+        return [ name, rules, :test ] if path.match?(rules[:file_pattern])
+      end
+      active_languages.each do |name, rules|
+        return [ name, rules, :helper ] if rules[:helper_pattern] && path.match?(rules[:helper_pattern])
+      end
+      nil
+    end
+
     def section_findings(section)
       path = section.deleted ? section.old_path : section.new_path
 
-      if @ceiling_files.include?(path)
-        return section.deleted ? [] : ceiling_findings(path, section.lines)
+      if @ceiling_files.include?(section.old_path) || @ceiling_files.include?(section.new_path)
+        if section.deleted || (@ceiling_files.include?(section.old_path) && !@ceiling_files.include?(section.new_path))
+          return [ Finding.new(:deleted_ceiling_file, section.old_path, "guarded ceiling file deleted or moved") ]
+        end
+        return ceiling_findings(path, section.lines)
       end
 
-      return [] unless (path.start_with?("test/") && path.end_with?(".rb")) ||
-        (section.old_path.to_s.start_with?("test/") && section.old_path.to_s.end_with?("_test.rb"))
+      old_match = detect_test_language(section.old_path)
+      new_match = section.deleted ? nil : detect_test_language(section.new_path)
 
-      if section.deleted ||
-          (section.old_path.to_s.start_with?("test/") && section.old_path.to_s.end_with?("_test.rb") &&
-           !(section.new_path.to_s.start_with?("test/") && section.new_path.to_s.end_with?("_test.rb")))
-        return section.old_path.to_s.end_with?("_test.rb") ? [ Finding.new(:deleted_test_file, section.old_path, "file deleted or moved out of test discovery") ] : []
+      if old_match && old_match[2] == :test
+        if section.deleted || !(new_match && new_match[2] == :test)
+          return [ Finding.new(:deleted_test_file, section.old_path, "file deleted or moved out of test discovery") ]
+        end
       end
 
-      content_findings(path, section.lines)
+      return [] unless new_match
+
+      lang_name, rules, _kind = new_match
+      content_findings(path, section.lines, lang_name, rules)
     end
 
-    def content_findings(path, lines)
+    def content_findings(path, lines, lang_name, rules)
       findings = []
+      removed_cases = []
+      added_cases = []
       net_assertions = 0
       old_doc = nil
       new_doc = nil
@@ -141,34 +217,43 @@ module Flagman
 
         body = line[1..].to_s
         if line.start_with?("+")
-          if old_doc&.last == :oracle && body.strip != old_doc.first
+          if lang_name == :ruby && old_doc&.last == :oracle && body.strip != old_doc.first
             findings << Finding.new(:changed_oracle, path, "added inside ORACLE heredoc #{old_doc.first}: #{body.strip}")
           end
           unless new_doc
-            findings << Finding.new(:added_skip, path, body.strip) if body.match?(SKIP)
-            @added_cases << test_name(body) if test_name(body)
-            net_assertions -= 1 if body.match?(ASSERTION)
+            findings << Finding.new(:added_skip, path, body.strip) if body.match?(rules[:skip])
+            findings << Finding.new(:weakened_assertion, path, body.strip) if rules[:weak_assertion] && body.match?(rules[:weak_assertion])
+            name = test_name(body, rules)
+            added_cases << name if name
+            net_assertions -= 1 if body.match?(rules[:assertion])
           end
-          new_doc, new_pending_oracle = heredoc_step(new_doc, body, new_pending_oracle)
+          new_doc, new_pending_oracle = heredoc_step(new_doc, body, new_pending_oracle) if lang_name == :ruby
         elsif line.start_with?("-")
-          if old_doc
+          if lang_name == :ruby && old_doc
             if old_doc.last == :snapshot && body.strip != old_doc.first
               findings << Finding.new(:changed_snapshot, path, "removed inside heredoc #{old_doc.first}: #{body.strip}")
             elsif old_doc.last == :oracle && body.strip != old_doc.first
               findings << Finding.new(:changed_oracle, path, "changed inside ORACLE heredoc #{old_doc.first}: #{body.strip}")
             end
           else
-            if (oracle = body.match(ORACLE_ASSIGNMENT))
+            if lang_name == :ruby && (oracle = body.match(ORACLE_ASSIGNMENT))
               findings << Finding.new(:changed_oracle, path, "#{oracle[1]} modified: #{body.strip}")
             end
-            @removed_cases << [ path, test_name(body) ] if test_name(body)
-            net_assertions += 1 if body.match?(ASSERTION)
+            name = test_name(body, rules)
+            removed_cases << name if name
+            net_assertions += 1 if body.match?(rules[:assertion])
           end
-          old_doc, old_pending_oracle = heredoc_step(old_doc, body, old_pending_oracle)
-        else
+          old_doc, old_pending_oracle = heredoc_step(old_doc, body, old_pending_oracle) if lang_name == :ruby
+        elsif lang_name == :ruby
           old_doc, old_pending_oracle = heredoc_step(old_doc, body, old_pending_oracle)
           new_doc, new_pending_oracle = heredoc_step(new_doc, body, new_pending_oracle)
         end
+      end
+
+      # Compare removed vs added cases strictly within this file section so
+      # deleting AlphaTest#test_smoke cannot be masked by adding BetaTest#test_smoke.
+      (removed_cases.uniq - added_cases).each do |name|
+        findings << Finding.new(:removed_test_case, path, name)
       end
 
       findings << Finding.new(:removed_assertions, path, "net #{net_assertions} assertion(s) removed") if net_assertions.positive?
@@ -266,9 +351,12 @@ module Flagman
       lines.each do |line|
         next if line.lstrip.start_with?("#")
 
-        if (section = line.match(/\A([a-zA-Z0-9_]+):\s*\z/))
+        if (section = line.match(/\A([a-zA-Z0-9_-]+):\s*\z/))
           current_section = section[1]
-        elsif (metric = line.match(/\A\s+([a-zA-Z0-9_]+):\s*(\d+)\b/))
+        elsif (flat = line.match(/\A([a-zA-Z0-9_-]+):\s*(\d+)\b/))
+          current_section = nil
+          map[flat[1]] = flat[2].to_i
+        elsif (metric = line.match(/\A\s+([a-zA-Z0-9_-]+):\s*(\d+)\b/))
           key = current_section ? "#{current_section}.#{metric[1]}" : metric[1]
           map[key] = metric[2].to_i
         end
@@ -276,9 +364,11 @@ module Flagman
       map
     end
 
-    def test_name(body)
-      match = body.match(TEST_CASE)
-      match && (match[2] || match[3])
+    def test_name(body, rules)
+      match = body.match(rules[:test_case])
+      return nil unless match
+
+      match.captures.compact.last
     end
   end
 end

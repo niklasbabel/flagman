@@ -22,6 +22,8 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4"
+          bundler-cache: false
+      - run: bundle install
       - uses: rubygems/release-gem@v1
         with:
           setup-trusted-publisher: true

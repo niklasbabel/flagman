@@ -13,6 +13,139 @@ class GateResultTest < Minitest::Test
     assert_equal 162, Flagman::GateResult.parse_tests_run(sample)
   end
 
+  def test_fails_closed_when_minitest_summary_reports_failures_despite_exit_zero
+    Dir.mktmpdir do |dir|
+      result_path = File.join(dir, "tmp", "flagman-result.json")
+      out = StringIO.new
+
+      rc = Flagman::GateResult.new(
+        command: [ RbConfig.ruby, "-e", 'puts "5 runs, 5 assertions, 1 failures, 0 errors, 0 skips"' ],
+        result_path:,
+        min_tests: 1,
+        out:
+      ).call
+
+      assert_equal 1, rc
+      refute File.exist?(result_path)
+      assert_includes out.string, "failures=1"
+    end
+  end
+
+  def test_timeout_always_fails_even_if_child_traps_term_and_exits_zero
+    Dir.mktmpdir do |dir|
+      result_path = File.join(dir, "tmp", "flagman-result.json")
+      out = StringIO.new
+      script = <<~RUBY
+        Signal.trap("TERM") do
+          puts "1 runs, 1 assertions, 0 failures, 0 errors, 0 skips"
+          $stdout.flush
+          exit 0
+        end
+        sleep 5
+      RUBY
+
+      rc = Flagman::GateResult.new(
+        command: [ RbConfig.ruby, "-e", script ],
+        result_path:,
+        min_tests: 1,
+        timeout: 0.15,
+        out:
+      ).call
+
+      assert_equal 124, rc
+      refute File.exist?(result_path)
+      assert_includes out.string, "exceeded timeout"
+    end
+  end
+
+  def test_cleans_up_grandchild_ignoring_term_after_leader_exits
+    Dir.mktmpdir do |dir|
+      pid_file = File.join(dir, "grandchild.pid")
+      leader_script = <<~RUBY
+        child = Process.spawn(RbConfig.ruby, "-e", 'Signal.trap("TERM", "IGNORE"); sleep 30')
+        File.write(#{pid_file.inspect}, child.to_s)
+        puts "1 runs, 1 assertions, 0 failures, 0 errors, 0 skips"
+      RUBY
+
+      rc = Flagman::GateResult.new(
+        command: [ RbConfig.ruby, "-e", leader_script ],
+        result_path: File.join(dir, "result.json"),
+        min_tests: 1,
+        out: StringIO.new
+      ).call
+
+      assert_equal 0, rc
+      grandchild_pid = File.read(pid_file).to_i
+      sleep 0.05
+      alive = begin
+        Process.kill(0, grandchild_pid)
+        true
+      rescue Errno::ESRCH
+        false
+      end
+      refute alive, "expected grandchild #{grandchild_pid} to be terminated"
+    end
+  end
+
+  def test_junit_xml_evidence_counts_non_skipped_and_fails_on_failures_or_missing_files
+    Dir.mktmpdir do |dir|
+      xml_path = File.join(dir, "junit.xml")
+      result_path = File.join(dir, "result.json")
+
+      # Passing suite with 1 skipped test and CDATA containing `<failure>` text (not a real failure tag)
+      File.write(xml_path, <<~XML)
+        <?xml version="1.0" encoding="UTF-8"?>
+        <testsuites>
+          <testsuite name="api" tests="3" failures="0" errors="0" skipped="1">
+            <testcase name="test_one"/>
+            <testcase name="test_two"><system-out><![CDATA[<failure>not real</failure>]]></system-out></testcase>
+            <testcase name="test_three"><skipped message="later"/></testcase>
+          </testsuite>
+        </testsuites>
+      XML
+
+      rc = Flagman::GateResult.new(
+        command: [ "true" ],
+        result_path:,
+        min_tests: 1,
+        junit_glob: File.join(dir, "*.xml"),
+        out: StringIO.new
+      ).call
+
+      assert_equal 0, rc
+      data = JSON.parse(File.read(result_path))
+      assert_equal "junit_xml", data["evidence"]
+      assert_equal 2, data["tests_run"]
+
+      # Failing JUnit XML must fail closed even when command exited 0
+      File.write(xml_path, <<~XML)
+        <testsuite name="api" tests="1" failures="1" errors="0">
+          <testcase name="test_broken"><failure message="boom"/></testcase>
+        </testsuite>
+      XML
+
+      rc_fail = Flagman::GateResult.new(
+        command: [ "true" ],
+        result_path:,
+        min_tests: 1,
+        junit_glob: File.join(dir, "*.xml"),
+        out: StringIO.new
+      ).call
+      assert_equal 1, rc_fail
+      refute File.exist?(result_path)
+
+      # Unmatched glob must fail closed
+      rc_missing = Flagman::GateResult.new(
+        command: [ "true" ],
+        result_path:,
+        min_tests: 1,
+        junit_glob: File.join(dir, "none-*.xml"),
+        out: StringIO.new
+      ).call
+      assert_equal 1, rc_missing
+    end
+  end
+
   def test_writes_result_on_success_enforces_min_tests_and_clears_stale_file_on_failure
     Dir.mktmpdir do |dir|
       result_path = File.join(dir, "tmp", "flagman-result.json")
@@ -28,6 +161,7 @@ class GateResultTest < Minitest::Test
       assert_equal 0, rc
       data = JSON.parse(File.read(result_path))
       assert_equal "flagman-result/v1", data["schema"]
+      assert_equal "minitest_stdout", data["evidence"]
       assert_equal 50, data["tests_run"]
       assert_kind_of Numeric, data["wall_s"]
 
@@ -48,6 +182,14 @@ class GateResultTest < Minitest::Test
         out: StringIO.new
       ).call
       assert_equal 17, rc_fail
+
+      # Missing executable returns 127 cleanly instead of raising ENOENT.
+      rc_missing = Flagman::GateResult.new(
+        command: [ "flagman-definitely-not-a-real-binary-xyz" ],
+        result_path:,
+        out: StringIO.new
+      ).call
+      assert_equal 127, rc_missing
     end
   end
 

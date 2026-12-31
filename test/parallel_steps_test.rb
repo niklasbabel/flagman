@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "test_helper"
+require "tmpdir"
 
 class ParallelStepsTest < Minitest::Test
   FakeCi = Struct.new(:results, :headings, :echoes) do
@@ -14,6 +15,12 @@ class ParallelStepsTest < Minitest::Test
 
     def echo(text, type:)
       echoes << [ text, type ]
+    end
+  end
+
+  class FakeCiRailsMain < FakeCi
+    def group(*)
+      yield
     end
   end
 
@@ -32,6 +39,15 @@ class ParallelStepsTest < Minitest::Test
     assert_equal 3, ci.headings.size
   end
 
+  def test_records_pair_results_for_rails_main_ci_shape
+    ci = FakeCiRailsMain.new
+    Flagman::ParallelSteps.around(ci, [ [ "Lint", "true" ] ], alongside: "Tests") do |overlap|
+      assert overlap.step("Tests", "true")
+    end
+
+    assert_equal [ [ true, "Tests" ], [ true, "Lint" ] ], ci.results
+  end
+
   def test_around_stops_long_step_early_when_overlapped_check_fails
     ci = FakeCi.new
     checks = [
@@ -48,6 +64,31 @@ class ParallelStepsTest < Minitest::Test
     assert_operator elapsed, :<, 5.0
     assert_equal [ false, false, true ], ci.results
     assert ci.echoes.any? { |line, _| line.include?("stopped after") && line.include?("Broken Check failed") }
+  end
+
+  def test_cleans_up_surviving_grandchild_in_background_step
+    Dir.mktmpdir do |dir|
+      pid_file = File.join(dir, "bg_child.pid")
+      bg_script = <<~RUBY
+        child = Process.spawn(RbConfig.ruby, "-e", 'Signal.trap("TERM", "IGNORE"); sleep 30')
+        File.write(#{pid_file.inspect}, child.to_s)
+      RUBY
+
+      ci = FakeCi.new
+      Flagman::ParallelSteps.around(ci, [ [ "BG", RbConfig.ruby, "-e", bg_script ] ], alongside: "Main") do |overlap|
+        assert overlap.step("Main", "true")
+      end
+
+      child_pid = File.read(pid_file).to_i
+      sleep 0.05
+      alive = begin
+        Process.kill(0, child_pid)
+        true
+      rescue Errno::ESRCH
+        false
+      end
+      refute alive, "expected background grandchild #{child_pid} to be terminated"
+    end
   end
 
   def test_run_inside_rescue_records_failed_check_instead_of_false_green

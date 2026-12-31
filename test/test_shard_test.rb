@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "test_helper"
+require "tmpdir"
 
 class TestShardTest < Minitest::Test
   def test_partition_is_complete_disjoint_and_balanced
@@ -13,6 +14,20 @@ class TestShardTest < Minitest::Test
       end
       assert_equal files.sort, selected.flatten.sort
       assert_equal files.size, selected.flatten.uniq.size
+    end
+  end
+
+  def test_unweighted_new_file_uses_median_duration_instead_of_raw_byte_size
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        files = %w[a_test.rb b_test.rb c_test.rb d_test.rb new_test.rb]
+        files.each { |f| File.write(f, "x" * 5000) }
+        weights = { "a_test.rb" => 60.0, "b_test.rb" => 60.0, "c_test.rb" => 60.0, "d_test.rb" => 60.0 }
+
+        buckets = Flagman::TestShard.parse("1/2").partition(files, weights:)
+        # 5 files of equal 60s weight must split 3 / 2, never 4 / 1 (which 5000 bytes would cause).
+        assert_equal [ 2, 3 ], buckets.map(&:size).sort
+      end
     end
   end
 

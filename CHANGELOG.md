@@ -5,15 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-31
+
+### Added
+
+- Shared `Flagman::ProcessRunner` for consistent process-group ownership, strict wall-clock timeouts (exit `124` even if a child catches `TERM` and exits `0`), and guaranteed cleanup of surviving descendants across `GateResult`, `SystemTestRerun`, and `ParallelSteps`.
+- Language-agnostic JUnit XML verification in `flagman run --junit GLOB` (pure stdlib, zero runtime dependencies) with `"evidence": "junit_xml"` vs `"minitest_stdout"` in `flagman-result.json`.
+- Multi-language test-integrity rules in `flagman integrity` (`--lang auto|ruby|js|python|go|swift`, `--path DIR`) covering Minitest, RSpec, Jest/Vitest/Playwright, pytest/unittest, Go tests, and Swift Testing/XCTest, plus trivialized assertion detection (`assert true`, `expect(true).toBe(true)`, `assert True`, `#expect(true)`).
+- `bundler/gem_tasks` in `Rakefile` + `bundle install` in `.github/workflows/release.yml` so RubyGems Trusted Publishing (`rake release`) works end to end.
+
+### Fixed
+
+- `flagman run` now fails closed if a Minitest summary or JUnit XML reports non-zero `failures` or `errors` even when a piped command exits `0`.
+- `flagman integrity` now passes `--src-prefix=a/ --dst-prefix=b/` to `git diff` (immune to `diff.noprefix=true`), scopes removed vs. added test cases per file, flags deleted ceiling files (`:deleted_ceiling_file`), parses flat top-level YAML ceilings, prefers live `gh pr view` over stale `GITHUB_EVENT_PATH`, and catches missing `gh` (`Errno::ENOENT`).
+- `Flagman::SystemTestReporter` now matches Minitest 5's exact plain-string `--name` semantics and records `minitest_major` so reruns use `--include` on Minitest 6+ and preserve trailing flags like `--seed`.
+- `Flagman::ParallelSteps` now supports both Rails 8.1 (`ci.results` booleans) and Rails `main`/8.2 (`[ok, title]` pairs) and preserves interactive TTY stdin during local non-CI runs.
+- `Flagman::TestShard` uses the median duration weight for unweighted files when duration weights are provided (instead of mixing raw byte sizes with seconds); `flagman shard` normalizes leading `./` before filtering `test/system/` and rejects conflicting positional vs. `--shard` specs.
+- Corrected README comparison of Rails 8.1 vs. Rails `main` and documented all CLI flags and environment variables.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added
 
-- Unified `flagman` CLI (`run`, `integrity`, `system-tests`, `shard`, `db-prefix`, `version`, `help`).
-- `Flagman::ParallelSteps` — fast-fail parallel step overlap for Rails 8+ `config/ci.rb` with exact argv preservation and process-group teardown.
-- `Flagman::SystemTestRerun` + bundled Minitest 5 & 6 completion reporter (`lib/flagman/reporters/flagman_system_test_reporter.rb`) for crash-safe single reruns and loud GitHub Actions flake annotations.
-- `Flagman::TestIntegrityDiff` — unified git-diff guard catching deleted/moved test files, removed cases, silent `skip`s, weakened `ORACLE_*` / snapshot assertions, and raised ceiling files without PR acknowledgement.
-- `Flagman::GateResult` — process-group-owning CI wrapper with `INT`/`TERM` forwarding, `--min-tests` zero-work guard, symlink-safe atomic JSON output (`tmp/flagman-result.json`).
-- `Flagman::TestShard` — deterministic longest-first bin-packing test sharder with strict input/weight validation.
-- `Flagman::GateDatabasePrefix` — PostgreSQL 63-byte-safe per-runner, per-run database prefix generator.
-- Bundled RBS type signatures (`sig/flagman.rbs`) and RubyGems Trusted Publishing workflow (`.github/workflows/release.yml`).
+- Initial release of Flagman (`run`, `integrity`, `system-tests`, `shard`, `db-prefix`, `ParallelSteps`, `SystemTestRerun`, `TestIntegrityDiff`, `GateResult`, `TestShard`, `GateDatabasePrefix`, RBS types).

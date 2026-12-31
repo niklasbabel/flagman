@@ -65,8 +65,8 @@ module Flagman
         Usage: flagman <command> [options]
 
         Commands:
-          run           Wrap a CI command, enforce --min-tests, and write a JSON result
-          integrity     Fail if a PR deletes, skips, or weakens tests without a reason
+          run           Wrap a CI command, enforce --min-tests (Minitest or --junit XML), and write JSON
+          integrity     Fail if a PR deletes, skips, or weakens tests (Ruby, JS/TS, Python, Go, Swift)
           system-tests  Rerun up to 5 flaky Minitest system tests once and report flakes
           shard         Deterministically partition test files across i/N shards
           db-prefix     Print a PostgreSQL 63-byte-safe per-runner database prefix
@@ -81,12 +81,14 @@ module Flagman
       result_path = @env.fetch("FLAGMAN_RESULT_PATH", GateResult::DEFAULT_RESULT_PATH)
       min_tests = 0
       timeout = nil
+      junit_glob = @env["FLAGMAN_JUNIT_GLOB"]
       show_help = false
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: flagman run [--output PATH] [--min-tests N] [--timeout SECS] -- <command ...>"
+        opts.banner = "Usage: flagman run [--output PATH] [--min-tests N] [--junit GLOB] [--timeout SECS] -- <command ...>"
         opts.on("--output PATH", "--result-path PATH", "Where to write JSON result on success (default: #{GateResult::DEFAULT_RESULT_PATH})") { |p| result_path = p }
         opts.on("--min-tests N", Integer, "Fail closed if fewer than N non-skipped tests ran") { |n| min_tests = n }
+        opts.on("--junit GLOB", "Parse JUnit XML files matching GLOB instead of Minitest stdout (language-agnostic)") { |g| junit_glob = g }
         opts.on("--timeout SECS", Float, "Optional wall-clock timeout in seconds") { |v| timeout = v }
         opts.on("-h", "--help", "Show help") { show_help = true }
       end
@@ -105,7 +107,7 @@ module Flagman
       raise ArgumentError, "--min-tests must be >= 0" if min_tests.negative?
       raise ArgumentError, "--timeout must be finite and positive" if timeout && (!timeout.finite? || !timeout.positive?)
 
-      GateResult.new(command: args, result_path:, out: @out, min_tests:, timeout:).call
+      GateResult.new(command: args, result_path:, out: @out, min_tests:, timeout:, junit_glob:).call
     end
 
     def run_system_tests(args)
@@ -142,11 +144,15 @@ module Flagman
     def run_integrity(args)
       ceiling_files = []
       base_ref = "origin/main"
+      language = :auto
+      paths = []
       show_help = false
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: flagman integrity [--base-ref REF] [--ceiling-file PATH ...]"
+        opts.banner = "Usage: flagman integrity [--base-ref REF] [--lang auto|ruby|js|python|go|swift] [--path DIR ...] [--ceiling-file PATH ...]"
         opts.on("--base-ref REF", "Default base ref when FLAGMAN_DIFF_BASE/CI_DIFF_BASE is unset (default: origin/main)") { |v| base_ref = v }
+        opts.on("--lang LANG", "Language rules: auto, ruby, js, python, go, swift (default: auto)") { |v| language = v.to_sym }
+        opts.on("--path PATH", "Limit diff inspection to specific path(s) (repeatable; default: whole repo)") { |p| paths << p }
         opts.on("--ceiling-file PATH", "Additional gate ceiling file to guard (repeatable)") { |p| ceiling_files << p }
         opts.on("-h", "--help", "Show help") { show_help = true }
       end
@@ -155,6 +161,10 @@ module Flagman
       if show_help
         @out.puts(parser)
         return 0
+      end
+
+      unless TestIntegrityDiff::SUPPORTED_LANGUAGES.include?(language)
+        raise ArgumentError, "unsupported --lang #{language.inspect} (expected #{TestIntegrityDiff::SUPPORTED_LANGUAGES.join(', ')})"
       end
 
       head_sha = verify_commit("HEAD")
@@ -166,15 +176,30 @@ module Flagman
       base_sha, early_rc = resolve_base(base_ref)
       return early_rc unless early_rc.nil?
 
-      guarded_paths = ([ "test" ] + ceiling_files).uniq
-      diff, git_err, ok = run_git("diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "-U100000", base_sha, head_sha, "--", *guarded_paths)
+      diff_cmd = [
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--src-prefix=a/", "--dst-prefix=b/",
+        "-M", "-U100000", base_sha, head_sha
+      ]
+      if !paths.empty? || !ceiling_files.empty?
+        guarded = (paths.empty? ? [ "." ] : paths) + ceiling_files
+        diff_cmd.push("--", *guarded.uniq)
+      end
+
+      diff, git_err, ok = run_git(*diff_cmd)
       unless ok
         @err.puts("Test integrity: git diff #{base_sha} #{head_sha} failed:\n#{git_err}")
         return 1
       end
 
       if diff.strip.empty?
-        @out.puts("Test integrity: no changes under test/ or guarded ceiling files.")
+        @out.puts("Test integrity: no test changes need a reason.")
+        return 0
+      end
+
+      findings = TestIntegrityDiff.findings(diff, ceiling_files:, language:)
+      if findings.empty?
+        @out.puts("Test integrity: no test changes need a reason.")
         return 0
       end
 
@@ -184,14 +209,14 @@ module Flagman
         return 1
       end
 
-      findings = TestIntegrityDiff.findings(diff, ceiling_files:)
       text, exit_status = TestIntegrityDiff.report(findings, body)
       (exit_status.zero? ? @out : @err).puts(text)
       exit_status
     end
 
     def run_shard(args)
-      spec = @env["FLAGMAN_TEST_SHARD"] || @env["CI_TEST_SHARD"]
+      flag_spec = nil
+      env_spec = @env["FLAGMAN_TEST_SHARD"] || @env["CI_TEST_SHARD"]
       glob = "test/**/*_test.rb"
       root = "test"
       exclude_system = true
@@ -201,7 +226,7 @@ module Flagman
 
       parser = OptionParser.new do |opts|
         opts.banner = "Usage: flagman shard [i/N] [--shard i/N] [--glob PATTERN] [--root DIR] [--include-system] [--weights FILE] [--allow-empty]"
-        opts.on("--shard SPEC", "Shard index/count (e.g. 1/3)") { |v| spec = v }
+        opts.on("--shard SPEC", "Shard index/count (e.g. 1/3)") { |v| flag_spec = v }
         opts.on("--glob PATTERN", "Glob pattern for test files (default: test/**/*_test.rb)") { |v| glob = v }
         opts.on("--root DIR", "Root directory for symlink-containment checks (default: test)") { |v| root = v }
         opts.on("--include-system", "Include test/system/**/*_test.rb") { exclude_system = false }
@@ -216,7 +241,14 @@ module Flagman
         return 0
       end
 
-      spec = args.shift if spec.to_s.empty? && !args.empty?
+      raise ArgumentError, "unexpected extra arguments: #{args.drop(1).join(' ')}" if args.size > 1
+
+      pos_spec = args.first
+      if pos_spec && flag_spec && pos_spec.strip != flag_spec.strip
+        raise ArgumentError, "conflicting shard specs: positional #{pos_spec.inspect} vs --shard #{flag_spec.inspect}"
+      end
+
+      spec = flag_spec || pos_spec || env_spec
       shard = TestShard.parse(spec)
       raise ArgumentError, "root directory does not exist: #{root}" unless File.directory?(root)
 
@@ -228,6 +260,7 @@ module Flagman
         real = File.realpath(f)
         real == root_real || real.start_with?("#{root_real}#{File::SEPARATOR}")
       end
+      files.map! { |f| f.delete_prefix("./") }
       files.reject! { |f| f.start_with?("test/system/") } if exclude_system
       weights = weights_path ? JSON.parse(File.read(weights_path)) : {}
 
@@ -268,6 +301,8 @@ module Flagman
     def run_git(*git_args)
       out, err, status = Open3.capture3("git", *git_args)
       [ out, err, status.success? ]
+    rescue Errno::ENOENT => e
+      [ "", e.message, false ]
     end
 
     def verify_commit(rev)
@@ -319,27 +354,39 @@ module Flagman
       return [ @env["FLAGMAN_PR_BODY"], nil ] unless @env["FLAGMAN_PR_BODY"].nil?
       return [ @env["CI_PR_BODY"], nil ] unless @env["CI_PR_BODY"].nil?
 
+      event_body = nil
+      event_pr_number = nil
       event_path = @env["GITHUB_EVENT_PATH"].to_s
       if !event_path.empty? && File.readable?(event_path)
         begin
           payload = JSON.parse(File.read(event_path))
           body = payload.dig("pull_request", "body")
-          return [ body.to_s, nil ] unless body.nil?
+          event_body = body.to_s unless body.nil?
+          num = payload.dig("pull_request", "number")
+          event_pr_number = num.to_s if num.is_a?(Integer) && num.positive?
         rescue JSON::ParserError
           nil
         end
       end
 
-      pr_num = (@env["FLAGMAN_PR_NUMBER"] || @env["CI_PR_NUMBER"]).to_s.strip
-      cmd = [ "gh", "pr", "view", "--json", "body", "-q", ".body" ]
-      if !pr_num.empty?
-        unless pr_num.match?(/\A[1-9]\d*\z/)
-          return [ nil, "Test integrity: invalid PR number #{pr_num.inspect}" ]
-        end
-        cmd.push("--", pr_num)
+      pr_num = (@env["FLAGMAN_PR_NUMBER"] || @env["CI_PR_NUMBER"] || event_pr_number).to_s.strip
+      if !pr_num.empty? && !pr_num.match?(/\A[1-9]\d*\z/)
+        return [ nil, "Test integrity: invalid PR number #{pr_num.inspect}" ]
       end
-      out, _err, status = Open3.capture3(*cmd)
-      [ status.success? ? out : "", nil ]
+
+      # Prefer live `gh pr view` when available (picks up PR body edits on reruns),
+      # gracefully falling back to GITHUB_EVENT_PATH or empty string when `gh` is
+      # absent or lacks pull-requests:read permissions.
+      cmd = [ "gh", "pr", "view", "--json", "body", "-q", ".body" ]
+      cmd.push("--", pr_num) unless pr_num.empty?
+      begin
+        out, _err, status = Open3.capture3(*cmd)
+        return [ out, nil ] if status.success?
+      rescue Errno::ENOENT
+        nil
+      end
+
+      [ event_body || "", nil ]
     end
   end
 end

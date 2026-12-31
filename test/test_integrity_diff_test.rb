@@ -29,35 +29,118 @@ class TestIntegrityDiffTest < Minitest::Test
     assert_equal 0, status
   end
 
-  def test_flags_deleted_test_file_and_configurable_ceiling_raise
+  def test_does_not_let_unrelated_file_mask_removed_test_case
     diff = <<~DIFF
-      diff --git a/test/models/old_test.rb b/test/models/old_test.rb
-      deleted file mode 100644
-      --- a/test/models/old_test.rb
-      +++ /dev/null
-      @@ -1,1 +0,0 @@
-      -class OldTest; end
-      diff --git a/config/ceilings.yml b/config/ceilings.yml
-      --- a/config/ceilings.yml
-      +++ b/config/ceilings.yml
-      @@ -1,2 +1,2 @@
-       checkout:
-      -  queries: 10
-      +  queries: 12
+      diff --git a/test/models/alpha_test.rb b/test/models/alpha_test.rb
+      --- a/test/models/alpha_test.rb
+      +++ b/test/models/alpha_test.rb
+      @@ -1,5 +1,1 @@
+       class AlphaTest < ActiveSupport::TestCase
+      -  def test_smoke
+      -    assert_equal 1, 1
+      -  end
+       end
+      diff --git a/test/models/beta_test.rb b/test/models/beta_test.rb
+      --- a/test/models/beta_test.rb
+      +++ b/test/models/beta_test.rb
+      @@ -1,1 +1,5 @@
+       class BetaTest < ActiveSupport::TestCase
+      +  def test_smoke
+      +    assert_equal 2, 2
+      +  end
+       end
     DIFF
 
-    findings = Flagman::TestIntegrityDiff.findings(diff, ceiling_files: [ "config/ceilings.yml" ])
-    assert_equal %i[deleted_test_file raised_ceiling], findings.map(&:kind)
+    findings = Flagman::TestIntegrityDiff.findings(diff)
+    removed = findings.select { |f| f.kind == :removed_test_case }
+    assert_equal 1, removed.size
+    assert_equal "test/models/alpha_test.rb", removed.first.path
+    assert_equal "test_smoke", removed.first.detail
+  end
 
-    _text, status = Flagman::TestIntegrityDiff.report(findings, "Test change: test/models/old_test.rb — merged into new_test.rb")
+  def test_flags_deleted_ceiling_file_and_flat_yaml_ceiling_raise
+    diff = <<~DIFF
+      diff --git a/config/flat_ceilings.yml b/config/flat_ceilings.yml
+      --- a/config/flat_ceilings.yml
+      +++ b/config/flat_ceilings.yml
+      @@ -1,2 +1,2 @@
+      -max_queries: 10
+      +max_queries: 99
+      diff --git a/config/deleted_ceilings.yml b/config/deleted_ceilings.yml
+      deleted file mode 100644
+      --- a/config/deleted_ceilings.yml
+      +++ /dev/null
+      @@ -1,1 +0,0 @@
+      -max_queries: 10
+    DIFF
+
+    findings = Flagman::TestIntegrityDiff.findings(
+      diff,
+      ceiling_files: %w[config/flat_ceilings.yml config/deleted_ceilings.yml]
+    )
+    assert_equal %i[raised_ceiling deleted_ceiling_file], findings.map(&:kind)
+
+    _text, status = Flagman::TestIntegrityDiff.report(findings, "Gate change: config/flat_ceilings.yml — approved")
     assert_equal 1, status
 
     full_ack = <<~BODY
-      Test change: test/models/old_test.rb — merged into new_test.rb
-      Gate change: config/ceilings.yml — owner approved new query budget
+      Gate change: config/flat_ceilings.yml — approved
+      Gate change: config/deleted_ceilings.yml — retired ceiling
     BODY
     _text, status = Flagman::TestIntegrityDiff.report(findings, full_ack)
     assert_equal 0, status
+  end
+
+  def test_flags_weakened_trivial_assertions_and_multi_language_skips
+    diff = <<~DIFF
+      diff --git a/test/models/order_test.rb b/test/models/order_test.rb
+      --- a/test/models/order_test.rb
+      +++ b/test/models/order_test.rb
+      @@ -1,3 +1,3 @@
+       test "total" do
+      -  assert_equal 42, order.total
+      +  assert true
+       end
+      diff --git a/web/src/cart.test.ts b/web/src/cart.test.ts
+      --- a/web/src/cart.test.ts
+      +++ b/web/src/cart.test.ts
+      @@ -1,3 +1,3 @@
+      -test("adds item", () => {
+      +test.skip("adds item", () => {
+         expect(1).toBe(1)
+       })
+      diff --git a/api/tests/test_billing.py b/api/tests/test_billing.py
+      --- a/api/tests/test_billing.py
+      +++ b/api/tests/test_billing.py
+      @@ -1,2 +1,3 @@
+      +@pytest.mark.skip(reason="flaky")
+       def test_invoice():
+           assert 1 == 1
+      diff --git a/pkg/worker/queue_test.go b/pkg/worker/queue_test.go
+      --- a/pkg/worker/queue_test.go
+      +++ b/pkg/worker/queue_test.go
+      @@ -1,2 +1,3 @@
+       func TestLease(t *testing.T) {
+      +    t.Skip("later")
+       }
+      diff --git a/ios/AppTests/SyncTests.swift b/ios/AppTests/SyncTests.swift
+      --- a/ios/AppTests/SyncTests.swift
+      +++ b/ios/AppTests/SyncTests.swift
+      @@ -1,2 +1,2 @@
+      -@Test func syncs() {
+      +@Test(.disabled("wip")) func syncs() {
+           #expect(1 == 1)
+       }
+    DIFF
+
+    findings = Flagman::TestIntegrityDiff.findings(diff)
+    by_path = findings.group_by(&:path).transform_values { |list| list.map(&:kind) }
+
+    assert_includes by_path["test/models/order_test.rb"], :weakened_assertion
+    assert_includes by_path["web/src/cart.test.ts"], :added_skip
+    assert_includes by_path["api/tests/test_billing.py"], :added_skip
+    assert_includes by_path["pkg/worker/queue_test.go"], :added_skip
+    assert_includes by_path["ios/AppTests/SyncTests.swift"], :added_skip
   end
 
   def test_flags_rename_that_drops_test_suffix

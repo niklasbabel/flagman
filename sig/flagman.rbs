@@ -6,6 +6,26 @@ module Flagman
   class Error < StandardError
   end
 
+  class ProcessRunner
+    class Result < Data
+      attr_reader output: String
+      attr_reader exit_code: Integer
+      attr_reader timed_out: bool
+      attr_reader signaled: bool
+    end
+
+    KILL_GRACE_SECONDS: Float
+    POST_EXIT_GRACE_SECONDS: Float
+
+    def self.run: (Array[String] command, ?env: Hash[String, String], ?out: untyped, ?timeout: Numeric?) -> Result
+    def self.terminate_group: (Integer? pid, ?signal: String) -> void
+    def self.group_alive?: (Integer? pid) -> bool
+    def self.cleanup_group: (Integer? pid, ?grace: Numeric) -> void
+
+    def initialize: (Array[String] command, ?env: Hash[String, String], ?out: untyped, ?timeout: Numeric?) -> void
+    def call: () -> Result
+  end
+
   class ParallelSteps
     class Overlap
       def initialize: (ParallelSteps runner, untyped ci) -> void
@@ -28,6 +48,7 @@ module Flagman
     MAX_RERUN: Integer
     ANNOTATION_TITLE: String
     SYSTEM_LOCATION: Regexp
+    FILTER_FLAGS: Array[String]
 
     class Failure < Struct[untyped]
       attr_accessor name: String
@@ -58,12 +79,14 @@ module Flagman
     TEST_FAILING_KINDS: Array[Symbol]
     GATE_FAILING_KINDS: Array[Symbol]
     FAILING_KINDS: Array[Symbol]
+    LANGUAGES: Hash[Symbol, Hash[Symbol, untyped]]
+    SUPPORTED_LANGUAGES: Array[Symbol]
 
-    def self.findings: (String diff_text, ?ceiling_files: Array[String]) -> Array[Finding]
+    def self.findings: (String diff_text, ?ceiling_files: Array[String], ?language: Symbol | String) -> Array[Finding]
     def self.unacknowledged: (Array[Finding] findings, String pr_body) -> Array[Finding]
     def self.report: (Array[Finding] findings, String pr_body) -> [String, Integer]
 
-    def initialize: (String diff_text, ?ceiling_files: Array[String]) -> void
+    def initialize: (String diff_text, ?ceiling_files: Array[String], ?language: Symbol | String) -> void
     def findings: () -> Array[Finding]
   end
 
@@ -90,7 +113,17 @@ module Flagman
     MINITEST_SUMMARY: Regexp
     SYSTEM_ROOT_SYMLINKS: Array[String]
 
+    class Summary < Data
+      attr_reader tests_run: Integer
+      attr_reader failures: Integer
+      attr_reader errors: Integer
+      attr_reader skips: Integer
+      attr_reader evidence: String
+    end
+
+    def self.parse_minitest: (String output) -> Summary
     def self.parse_tests_run: (String output) -> Integer
+    def self.parse_junit_files: (Array[String] paths) -> Summary
     def self.validate_safe_path!: (String path) -> String
     def self.write_atomic: (String path, Hash[String, untyped] payload) -> void
 
@@ -99,7 +132,8 @@ module Flagman
       ?result_path: String?,
       ?out: untyped,
       ?min_tests: Integer,
-      ?timeout: Numeric?
+      ?timeout: Numeric?,
+      ?junit_glob: String?
     ) -> void
 
     def call: () -> Integer

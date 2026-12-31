@@ -4,12 +4,14 @@ require "fileutils"
 require "json"
 require "pathname"
 require "tempfile"
+require_relative "process_runner"
 
 module Flagman
-  # Wraps a gate command (typically `bin/ci`), streams its combined output live,
-  # owns the child process group (forwarding INT/TERM), preserves exact exit and
-  # signal codes, enforces a zero-work `--min-tests` guard, and atomically writes
-  # a structured JSON result file on success with symlink-safe path validation.
+  # Wraps a CI command (e.g. `bin/ci`, `npm test`, `pytest`), streams its output
+  # live, owns the child process group (forwarding INT/TERM and enforcing
+  # wall-clock deadlines), verifies executed non-skipped tests via JUnit XML or
+  # Minitest summaries (failing closed on reported failures/errors or zero work),
+  # and atomically writes a structured JSON result file on success.
   class GateResult
     DEFAULT_RESULT_PATH = "tmp/flagman-result.json"
     SCHEMA = "flagman-result/v1"
@@ -17,11 +19,84 @@ module Flagman
     MINITEST_SUMMARY = /^\s*(\d+)\s+runs,\s+(\d+)\s+assertions,\s+(\d+)\s+failures,\s+(\d+)\s+errors,\s+(\d+)\s+skips\s*$/
     SYSTEM_ROOT_SYMLINKS = %w[/var /tmp /etc].freeze
 
-    def self.parse_tests_run(output)
+    Summary = Data.define(:tests_run, :failures, :errors, :skips, :evidence)
+
+    def self.parse_minitest(output)
       clean = output.to_s.gsub(ANSI_ESCAPE, "")
-      clean.scan(MINITEST_SUMMARY).sum do |runs, _assertions, _failures, _errors, skips|
-        [ runs.to_i - skips.to_i, 0 ].max
+      runs_total = 0
+      failures_total = 0
+      errors_total = 0
+      skips_total = 0
+
+      clean.scan(MINITEST_SUMMARY).each do |runs, _assertions, failures, errors, skips|
+        runs_total += runs.to_i
+        failures_total += failures.to_i
+        errors_total += errors.to_i
+        skips_total += skips.to_i
       end
+
+      Summary.new(
+        tests_run: [ runs_total - skips_total, 0 ].max,
+        failures: failures_total,
+        errors: errors_total,
+        skips: skips_total,
+        evidence: "minitest_stdout"
+      )
+    end
+
+    def self.parse_tests_run(output)
+      parse_minitest(output).tests_run
+    end
+
+    # Pure-stdlib JUnit XML parser (no rexml dependency, safe under Ruby 3.2-4.0
+    # Bundler isolation). Validates XML root, counts non-skipped <testcase> items,
+    # and aggregates failures/errors from both attributes and child tags.
+    def self.parse_junit_files(paths)
+      files = Array(paths).map(&:to_s).select { |p| File.file?(p) }.sort
+      raise ArgumentError, "no JUnit XML files matched" if files.empty?
+
+      tests_run = 0
+      failures = 0
+      errors = 0
+      skips = 0
+
+      files.each do |path|
+        xml = File.read(path, encoding: "UTF-8")
+        # Strip XML comments and CDATA contents so literal `<failure` inside logs isn't misread.
+        stripped = xml.gsub(/<!--.*?-->/m, "").gsub(/<!\[CDATA\[.*?\]\]>/m, "")
+        unless stripped.match?(/<testsuites?\b/i) && stripped.match?(/<\/testsuites?>/i)
+          raise ArgumentError, "invalid JUnit XML (missing testsuite root): #{path}"
+        end
+
+        suite_failures = 0
+        suite_errors = 0
+        stripped.scan(/<testsuite\b([^>]*)>/i).each do |(attrs)|
+          suite_failures += attrs[/\bfailures=["'](\d+)["']/i, 1].to_i
+          suite_errors += attrs[/\berrors=["'](\d+)["']/i, 1].to_i
+        end
+
+        case_count = 0
+        case_skips = 0
+        case_failures = 0
+        case_errors = 0
+
+        # Self-closing <testcase .../>
+        stripped.scan(/<testcase\b[^>]*\/>/i) { case_count += 1 }
+        # Block <testcase ...>...</testcase>
+        stripped.scan(/<testcase\b[^>]*>(.*?)<\/testcase>/im).each do |(inner)|
+          case_count += 1
+          case_skips += 1 if inner.match?(/<skipped\b/i)
+          case_failures += 1 if inner.match?(/<failure\b/i)
+          case_errors += 1 if inner.match?(/<error\b/i)
+        end
+
+        tests_run += [ case_count - case_skips, 0 ].max
+        skips += case_skips
+        failures += [ case_failures, suite_failures ].max
+        errors += [ case_errors, suite_errors ].max
+      end
+
+      Summary.new(tests_run:, failures:, errors:, skips:, evidence: "junit_xml")
     end
 
     def self.validate_safe_path!(path)
@@ -70,7 +145,7 @@ module Flagman
       end
     end
 
-    def initialize(command:, result_path: DEFAULT_RESULT_PATH, out: $stdout, min_tests: 0, timeout: nil)
+    def initialize(command:, result_path: DEFAULT_RESULT_PATH, out: $stdout, min_tests: 0, timeout: nil, junit_glob: nil)
       @command = Array(command).map(&:to_s)
       raise ArgumentError, "command is empty" if @command.empty?
 
@@ -78,6 +153,7 @@ module Flagman
       @out = out
       @min_tests = min_tests.to_i
       @timeout = timeout
+      @junit_glob = junit_glob && !junit_glob.to_s.strip.empty? ? junit_glob.to_s : nil
     end
 
     def call
@@ -85,110 +161,51 @@ module Flagman
       File.delete(safe_path) if safe_path && File.exist?(safe_path)
 
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      output = +""
-      status = run_command(output)
-
-      exit_code = if status.nil?
-        1
-      elsif status.signaled?
-        128 + status.termsig
-      else
-        status.exitstatus
-      end
-
+      run_result = ProcessRunner.run(@command, out: @out, timeout: @timeout)
       wall_s = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
-      if exit_code.zero?
-        tests_run = self.class.parse_tests_run(output)
-        if @min_tests.positive? && tests_run < @min_tests
-          @out.puts "\nflagman run: zero-work guard failed (tests_run=#{tests_run} < min_tests=#{@min_tests})"
-          return 1
-        end
-        if safe_path
-          self.class.write_atomic(safe_path, {
-            "schema" => SCHEMA,
-            "tests_run" => tests_run,
-            "wall_s" => wall_s
-          })
-        end
+
+      if run_result.timed_out
+        @out.puts "\nflagman run: command exceeded timeout (#{@timeout}s)"
+        return 124
       end
-      exit_code
+
+      return run_result.exit_code unless run_result.exit_code.zero?
+
+      summary = evaluate_evidence(run_result.output)
+      return 1 if summary.nil?
+
+      if summary.failures.positive? || summary.errors.positive?
+        @out.puts "\nflagman run: test summary reported failures=#{summary.failures}, errors=#{summary.errors} despite exit 0"
+        return 1
+      end
+
+      if @min_tests.positive? && summary.tests_run < @min_tests
+        @out.puts "\nflagman run: zero-work guard failed (tests_run=#{summary.tests_run} < min_tests=#{@min_tests})"
+        return 1
+      end
+
+      if safe_path
+        self.class.write_atomic(safe_path, {
+          "schema" => SCHEMA,
+          "evidence" => summary.evidence,
+          "tests_run" => summary.tests_run,
+          "wall_s" => wall_s
+        })
+      end
+      0
     end
 
     private
 
-    def run_command(output)
-      read_io, write_io = IO.pipe
-      pid = nil
-      status = nil
-      prev_int = nil
-      prev_term = nil
-
-      begin
-        pid = Process.spawn(*@command, out: write_io, err: write_io, pgroup: true)
-        write_io.close
-
-        forward = ->(sig) {
-          begin
-            Process.kill(sig, -pid)
-          rescue Errno::ESRCH
-            nil
-          end
-        }
-        prev_int = Signal.trap("INT") { forward.call("INT") }
-        prev_term = Signal.trap("TERM") { forward.call("TERM") }
-
-        deadline = @timeout ? Process.clock_gettime(Process::CLOCK_MONOTONIC) + @timeout : nil
-        reader = Thread.new do
-          loop do
-            chunk = read_io.readpartial(4096)
-            output << chunk
-            @out.write(chunk)
-            @out.flush
-          rescue EOFError, IOError
-            break
-          end
-        end
-
-        loop do
-          reaped, status = Process.wait2(pid, Process::WNOHANG)
-          break if reaped
-
-          if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
-            terminate_group(pid)
-            status = reap_with_escalation(pid)
-            break
-          end
-          sleep 0.05
-        end
-        reader.join(2)
-      ensure
-        Signal.trap("INT", prev_int) if prev_int
-        Signal.trap("TERM", prev_term) if prev_term
-        write_io.close unless write_io.closed?
-        read_io.close unless read_io.closed?
-        terminate_group(pid, signal: "KILL") if pid && status.nil?
+    def evaluate_evidence(output)
+      if @junit_glob
+        matches = Dir.glob(@junit_glob).select { |p| File.file?(p) && !File.symlink?(p) }
+        self.class.parse_junit_files(matches)
+      else
+        self.class.parse_minitest(output)
       end
-      status
-    end
-
-    def terminate_group(pid, signal: "TERM")
-      Process.kill(signal, -pid)
-    rescue Errno::ESRCH
-      nil
-    end
-
-    def reap_with_escalation(pid)
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3.0
-      loop do
-        reaped, status = Process.wait2(pid, Process::WNOHANG)
-        return status if reaped
-        break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
-
-        sleep 0.05
-      end
-      terminate_group(pid, signal: "KILL")
-      Process.wait2(pid).last
-    rescue Errno::ECHILD
+    rescue ArgumentError => e
+      @out.puts "\nflagman run: #{e.message}"
       nil
     end
   end

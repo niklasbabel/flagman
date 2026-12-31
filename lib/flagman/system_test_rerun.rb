@@ -2,15 +2,17 @@
 
 require "json"
 require "tmpdir"
+require_relative "process_runner"
 
 module Flagman
-  # One retry for at most MAX_RERUN failed system tests. A passing retry is
-  # reported loudly as a flake (not silent success); crashes, incomplete runs,
-  # signals, and skips never clear a failure.
+  # One retry for at most MAX_RERUN failed Minitest system tests. A passing
+  # retry is reported loudly as a flake (not silent success); crashes, timeouts,
+  # incomplete runs, signals, and skips never clear a failure.
   class SystemTestRerun
     MAX_RERUN = 5
     ANNOTATION_TITLE = "Flaky system test"
     SYSTEM_LOCATION = %r{\Atest/system/(?:[\w-]+/)*[\w-]+_test\.rb:[1-9]\d*\z}
+    FILTER_FLAGS = %w[-n --name -i --include].freeze
 
     Failure = Struct.new(:name, :location) do
       def to_s = "#{name} #{location}"
@@ -31,7 +33,7 @@ module Flagman
     def call
       first_attempt = @run.call(@command)
       first = verified_results(first_attempt)
-      return failure_exit(first_attempt, "system tests: incomplete execution, crash or non-test failure, not rerun") unless first
+      return failure_exit(first_attempt, "system tests: incomplete execution, timeout, crash or non-test failure, not rerun") unless first
 
       failed = first.select { |result| %w[F E].include?(result["code"]) }
         .map { |result| Failure.new(result["name"], result["location"]) }
@@ -43,7 +45,8 @@ module Flagman
       names = failed.map(&:name)
       files = failed.map { |failure| failure.location.split(":").first }.uniq
       filter = "/\\A(?:#{names.map { |name| Regexp.escape(name) }.join('|')})\\z/"
-      rerun_cmd = build_rerun_command(files, filter)
+      minitest_major = first_attempt[2].is_a?(Hash) ? first_attempt[2]["minitest_major"] : nil
+      rerun_cmd = build_rerun_command(files, filter, minitest_major:)
       rerun_attempt = @run.call(rerun_cmd)
       rerun = verified_results(rerun_attempt, expected: names)
       return failure_exit(rerun_attempt, "system tests: incomplete or invalid rerun, original failures remain: #{failed.join(', ')}") unless rerun
@@ -58,12 +61,35 @@ module Flagman
 
     private
 
-    # Preserve caller's launcher prefix (e.g. `bundle exec rails` or `bin/rails`)
-    # while replacing `test:system` with `test <files> --name <filter>`.
-    def build_rerun_command(files, filter)
+    # Preserve caller's launcher prefix AND trailing runner options (e.g. `--seed`),
+    # replacing `test:system` with `test <files>` and stripping any prior filter flags.
+    # Uses `--include` on Minitest 6+ to avoid deprecation warnings, `--name` on Minitest 5.
+    def build_rerun_command(files, filter, minitest_major: nil)
       idx = @command.index("test:system") || @command.index("test")
       prefix = idx ? @command[0...idx] : [ "bin/rails" ]
-      [ *prefix, "test", *files, *@rerun_args, "--name", filter ]
+      trailing = idx ? extract_trailing_options(@command[(idx + 1)..]) : []
+      filter_flag = minitest_major.to_i >= 6 ? "--include" : "--name"
+      [ *prefix, "test", *files, *trailing, *@rerun_args, filter_flag, filter ]
+    end
+
+    def extract_trailing_options(tokens)
+      kept = []
+      skip_next = false
+      Array(tokens).each do |tok|
+        if skip_next
+          skip_next = false
+          next
+        end
+        if FILTER_FLAGS.include?(tok)
+          skip_next = true
+          next
+        end
+        next if tok.start_with?("--name=", "--include=", "-n", "-i") && tok.length > 2 && FILTER_FLAGS.any? { |f| tok.start_with?(f) }
+        next unless tok.start_with?("-") || kept.last&.start_with?("-")
+
+        kept << tok
+      end
+      kept
     end
 
     def failure_exit(attempt, message)
@@ -122,93 +148,14 @@ module Flagman
           "RUBYOPT" => [ @env["RUBYOPT"], "-rflagman_system_test_reporter" ].compact.reject(&:empty?).join(" ")
         }
 
-        read_io, write_io = IO.pipe
-        pid = nil
-        output = +""
-        status = nil
-        prev_int = nil
-        prev_term = nil
-
-        begin
-          pid = Process.spawn(child_env, *command, out: write_io, err: write_io, pgroup: true)
-          write_io.close
-
-          forward = ->(sig) {
-            begin
-              Process.kill(sig, -pid)
-            rescue Errno::ESRCH
-              nil
-            end
-          }
-          prev_int = Signal.trap("INT") { forward.call("INT") }
-          prev_term = Signal.trap("TERM") { forward.call("TERM") }
-
-          deadline = @timeout ? Process.clock_gettime(Process::CLOCK_MONOTONIC) + @timeout : nil
-          reader = Thread.new do
-            loop do
-              chunk = read_io.readpartial(4096)
-              output << chunk
-              @out.write(chunk)
-              @out.flush
-            rescue EOFError, IOError
-              break
-            end
-          end
-
-          loop do
-            reaped, status = Process.wait2(pid, Process::WNOHANG)
-            break if reaped
-
-            if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
-              terminate_group(pid)
-              status = reap_with_escalation(pid)
-              break
-            end
-            sleep 0.05
-          end
-          reader.join(2)
-        ensure
-          Signal.trap("INT", prev_int) if prev_int
-          Signal.trap("TERM", prev_term) if prev_term
-          write_io.close unless write_io.closed?
-          read_io.close unless read_io.closed?
-          terminate_group(pid, signal: "KILL") if pid && status.nil?
+        run_result = ProcessRunner.run(command, env: child_env, out: @out, timeout: @timeout)
+        evidence = if !run_result.timed_out && File.file?(report_path)
+          JSON.parse(File.read(report_path))
         end
-
-        exit_status = if status.nil?
-          1
-        elsif status.signaled?
-          128 + status.termsig
-        else
-          status.exitstatus
-        end
-
-        evidence = JSON.parse(File.read(report_path)) if File.file?(report_path)
-        [ output, exit_status, evidence ]
+        [ run_result.output, run_result.exit_code, evidence ]
       rescue JSON::ParserError
-        [ output, exit_status, nil ]
+        [ run_result&.output.to_s, run_result&.exit_code || 1, nil ]
       end
-    end
-
-    def terminate_group(pid, signal: "TERM")
-      Process.kill(signal, -pid)
-    rescue Errno::ESRCH
-      nil
-    end
-
-    def reap_with_escalation(pid)
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3.0
-      loop do
-        reaped, status = Process.wait2(pid, Process::WNOHANG)
-        return status if reaped
-        break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
-
-        sleep 0.05
-      end
-      terminate_group(pid, signal: "KILL")
-      Process.wait2(pid).last
-    rescue Errno::ECHILD
-      nil
     end
   end
 end
