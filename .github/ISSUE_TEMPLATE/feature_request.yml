@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose a focused CI gate capability grounded in a real workflow problem
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: What real CI failure mode or blind spot are you trying to prevent?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Keep Flagman small, zero-dependency, and fail-closed.
+    validations:
+      required: true

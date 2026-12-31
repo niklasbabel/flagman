@@ -1,0 +1,28 @@
+name: Bug report
+description: Report a reproducible defect or false-green/false-red behavior in Flagman
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the defect clearly (especially any fail-open / false-green case).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Exact command, input diff/XML, or Ruby snippet to reproduce the issue.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Environment
+      description: Flagman version, Ruby version, Minitest version, and OS.
+      placeholder: "flagman 0.1.2, Ruby 3.4, Minitest 6.1, Linux"
+    validations:
+      required: true
