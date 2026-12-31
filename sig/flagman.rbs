@@ -1,0 +1,131 @@
+# Type signatures for Flagman (RBS 3+)
+
+module Flagman
+  VERSION: String
+
+  class Error < StandardError
+  end
+
+  class ParallelSteps
+    class Overlap
+      def initialize: (ParallelSteps runner, untyped ci) -> void
+      def step: (String title, *String command) -> bool
+    end
+
+    def self.around: [T] (untyped ci, Array[Array[untyped]] steps, alongside: String) { (Overlap) -> T } -> T
+    def self.run: (untyped ci, Array[Array[untyped]] steps, alongside: String) -> nil
+    def self.start: (Array[Array[untyped]] steps, alongside: String) -> ParallelSteps
+    def self.elapsed_text: (Numeric seconds) -> String
+
+    def initialize: (Array[Array[untyped]] steps, alongside: String) -> void
+    def start: () -> ParallelSteps
+    def record: (untyped ci) -> void
+    def run_main: (untyped ci, String title, Array[untyped] command) -> bool
+    def stop: () -> void
+  end
+
+  class SystemTestRerun
+    MAX_RERUN: Integer
+    ANNOTATION_TITLE: String
+    SYSTEM_LOCATION: Regexp
+
+    class Failure < Struct[untyped]
+      attr_accessor name: String
+      attr_accessor location: String
+      def to_s: () -> String
+    end
+
+    def initialize: (
+      command: Array[String],
+      ?run: (^(Array[String]) -> [String, Integer, Hash[String, untyped]?])?,
+      ?out: untyped,
+      ?env: untyped,
+      ?max_rerun: Integer,
+      ?rerun_args: Array[String],
+      ?timeout: Numeric?
+    ) -> void
+
+    def call: () -> Integer
+  end
+
+  class TestIntegrityDiff
+    class Finding < Data
+      attr_reader kind: Symbol
+      attr_reader path: String
+      attr_reader detail: String
+    end
+
+    TEST_FAILING_KINDS: Array[Symbol]
+    GATE_FAILING_KINDS: Array[Symbol]
+    FAILING_KINDS: Array[Symbol]
+
+    def self.findings: (String diff_text, ?ceiling_files: Array[String]) -> Array[Finding]
+    def self.unacknowledged: (Array[Finding] findings, String pr_body) -> Array[Finding]
+    def self.report: (Array[Finding] findings, String pr_body) -> [String, Integer]
+
+    def initialize: (String diff_text, ?ceiling_files: Array[String]) -> void
+    def findings: () -> Array[Finding]
+  end
+
+  class GateDatabasePrefix
+    DEFAULT_STEM: String
+    STEM_PATTERN: Regexp
+    RUN_ID_PATTERN: Regexp
+    RUNNER_KEY_LENGTH: Integer
+    IDENTIFIER_LIMIT: Integer
+    LONGEST_SUFFIX: String
+    MAX_RUN_ID_BYTES: Integer
+
+    def self.for: (runner_name: String, run_id: String | Integer, ?stem: String) -> GateDatabasePrefix
+
+    def initialize: (String runner_name, String | Integer run_id, ?stem: String) -> void
+    def runner_key: () -> String
+    def to_s: () -> String
+  end
+
+  class GateResult
+    DEFAULT_RESULT_PATH: String
+    SCHEMA: String
+    ANSI_ESCAPE: Regexp
+    MINITEST_SUMMARY: Regexp
+    SYSTEM_ROOT_SYMLINKS: Array[String]
+
+    def self.parse_tests_run: (String output) -> Integer
+    def self.validate_safe_path!: (String path) -> String
+    def self.write_atomic: (String path, Hash[String, untyped] payload) -> void
+
+    def initialize: (
+      command: Array[String],
+      ?result_path: String?,
+      ?out: untyped,
+      ?min_tests: Integer,
+      ?timeout: Numeric?
+    ) -> void
+
+    def call: () -> Integer
+  end
+
+  class TestShard
+    SPEC_PATTERN: Regexp
+    MAX_SHARDS: Integer
+
+    attr_reader index: Integer
+    attr_reader count: Integer
+
+    def self.parse: (String spec) -> TestShard
+    def self.validate_weights!: (Hash[String, Numeric] weights) -> Hash[String, Float]
+
+    def initialize: (index: Integer, count: Integer) -> void
+    def partition: (Array[String] files, ?weights: Hash[String, Numeric]) -> Array[Array[String]]
+    def select: (Array[String] files, ?weights: Hash[String, Numeric]) -> Array[String]
+  end
+
+  class CLI
+    COMMANDS: Array[String]
+
+    def self.run: (?Array[String] argv, ?out: untyped, ?err: untyped, ?env: untyped) -> Integer
+
+    def initialize: (?out: untyped, ?err: untyped, ?env: untyped) -> void
+    def call: (Array[String] argv) -> Integer
+  end
+end

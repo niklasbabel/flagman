@@ -1,0 +1,27 @@
+name: Release to RubyGems
+
+# Run manually after configuring RubyGems Trusted Publishing for this repository:
+# https://guides.rubygems.org/trusted-publishing/
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - uses: rubygems/release-gem@v1
+        with:
+          setup-trusted-publisher: true

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby-version: ["3.2", "3.4", "4.0"]
+        minitest-version: ["~> 5.25", "~> 6.0"]
+    env:
+      MINITEST_VERSION: ${{ matrix.minitest-version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby-version }}
+          bundler-cache: false
+      - run: bundle install
+      - run: bundle exec rake test
+      - run: |
+          gem build flagman.gemspec
+          gem install --local --no-document flagman-*.gem
+          flagman version
+          flagman help >/dev/null
+          flagman run --help >/dev/null
+          flagman integrity --help >/dev/null
+          flagman system-tests --help >/dev/null
+          flagman shard --help >/dev/null
+          flagman db-prefix --help >/dev/null
+
+  types:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: rbs -I sig validate
